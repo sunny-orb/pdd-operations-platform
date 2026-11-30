@@ -16,6 +16,7 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 from app.core.config import Settings
 from app.modules.assistant.chat import ChatScope, Product, QueryRun, answer_question, build_agent
 from app.modules.assistant.conversation import plan_turn
+from app.modules.assistant.references import ProductQueryReference
 from app.modules.knowledge.sop_transport import worker_token
 from app.modules.product_board.repository import BoardError
 
@@ -31,6 +32,7 @@ class PriorTurn(BaseModel):
     question: Question
     answer: str = Field(min_length=1, max_length=8000)
     status: Literal["answered", "no_evidence", "need_selection"] = "answered"
+    product_query: ProductQueryReference | None = None
 
 
 class Generation(BaseModel):

@@ -46,6 +46,8 @@ curl --noproxy '*' -sS http://127.0.0.1:8000/api/v1/assistant/chat \
 
 **同一范围的追问沿用服务端返回的 `query_context`。** `risk_reference` 记录上轮明确点名的风险商品，含 listing_id、shop_id、data_version、date_from、date_to。原样回传供单款追问核验，收到 null 时清除。它独立于页面筛选。 页面跟随开启时，切页或修改筛选后的新问题使用新范围；明确引用旧问题时使用对应轮次的范围和相关历史。关闭跟随后，从全局入口提问，省略页面商品、店铺和日期。每次提交固定当时的筛选。可保留尚待澄清的问题，停止、失败和断流的半段正文排除在完成历史之外。
 
+已答轮次仅有一份单款报告时，可在该 `history[]` 项附带 `product_query`，从报告原样取 `kind`、`product.listing_id`、`product.shop_id`、`period.date_to`，在该字段内用 `kind`、`listing_id`、`shop_id`、`date_to` 平铺传回。`kind` 为 `product_performance` 或 `product_promotion`。服务端核实当前商品与发布版本后，可直接承接只更换期间的追问。未传该字段时沿用普通问答流程。
+
 ## 返回结果
 
 | 字段                                       | 前端怎么用                                                                                                                     |

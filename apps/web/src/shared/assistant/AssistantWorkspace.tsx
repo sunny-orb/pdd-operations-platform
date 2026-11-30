@@ -291,12 +291,26 @@ export function AssistantWorkspace({ children }: { children: ReactNode }) {
                 sameProduct(conversationSubject(t.result, t.scope), turn.scope.subject),
             )
             .slice(-6)
-            .map((t) => ({
-              page: t.scope.page,
-              question: t.question,
-              answer: t.result!.answer.slice(0, 8000),
-              status: t.result!.status,
-            })),
+            .map((t) => {
+              const result = t.result!;
+              const [report] = result.reports;
+              const productQuery =
+                result.status === "answered" && result.reports.length === 1 && "product" in report
+                  ? {
+                      kind: report.kind,
+                      listing_id: report.product.listing_id,
+                      shop_id: report.product.shop_id,
+                      date_to: report.period.date_to,
+                    }
+                  : undefined;
+              return {
+                page: t.scope.page,
+                question: t.question,
+                answer: result.answer.slice(0, 8000),
+                status: result.status,
+                product_query: productQuery,
+              };
+            }),
         }),
       });
       const result = await readAnswer(response, (event) => {

@@ -593,6 +593,8 @@ def test_anchored_rolling_window_and_mixed_date_requests():
     for text in (
         "昨天和最近 7 天比",
         "近7天和过去14天",
+        "近一个月和近7天比较",
+        "过去一个月和上个月怎么比",
         "从昨天到今天",
         "2026-10-20 和近7天相比",
         "截至10月20日的近7天",
@@ -601,6 +603,17 @@ def test_anchored_rolling_window_and_mixed_date_requests():
         run = QueryRun(None, scope, text)
         with pytest.raises(Clarify):
             run.dates("default", None, None)
+
+
+@pytest.mark.parametrize("question", ["近一个月呢", "最近的一个月怎么样？", "过去1个月的数据"])
+def test_ordinary_rolling_month_ignores_dates_guessed_by_model(question):
+    from datetime import date
+
+    from app.modules.assistant.chat import ChatScope, QueryRun
+
+    scope = ChatScope(date_from=date(2026, 11, 23), date_to=date(2026, 11, 29))
+    run = QueryRun(None, scope, question)
+    assert run.dates("default", date(2026, 11, 1), date(2026, 11, 29)) == (None, None, 30)
 
 
 def test_calendar_month_ranges_come_from_the_question_not_the_model():

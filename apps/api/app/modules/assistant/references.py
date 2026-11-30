@@ -2,7 +2,7 @@
 
 import re
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -26,6 +26,16 @@ class RiskReference(BaseModel):
         if self.date_from > self.date_to:
             raise ValueError("商品引用的起止日期无效")
         return self
+
+
+class ProductQueryReference(BaseModel):
+    """同一商品上一轮的查询类型与实际截止日，供只换期间的追问核对。"""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["product_performance", "product_promotion"]
+    listing_id: Annotated[str, Field(min_length=1, max_length=160)]
+    shop_id: Annotated[str, Field(min_length=1, max_length=160)]
+    date_to: date
 
 
 def refers_to_product(question: str) -> bool:

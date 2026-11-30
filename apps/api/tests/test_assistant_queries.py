@@ -1,13 +1,19 @@
 """单款问答在真实隔离 PostgreSQL 使用与看板相同的发布事实。"""
 
+import asyncio
 from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import FunctionModel
 
+from app.api.assistant import PriorTurn
+from app.modules.assistant import chat
 from app.modules.product_board.repository import BoardError
 from app.modules.product_board.source import normalize
 from app.modules.product_board.storage import ProductBoardStore
+from tests.test_assistant_conversation import settings
 
 pytest_plugins = ["tests.sales_pg_support"]
 
@@ -215,6 +221,91 @@ def test_recent_days_uses_published_product_date_in_both_domains(published):
         for invalid in (0, 32, True):
             with pytest.raises(BoardError, match="INVALID_SCOPE"):
                 query(published, product["listing_id"], recent_days=invalid)
+
+
+@pytest.mark.parametrize(
+    (
+        "report_kind",
+        "tool",
+        "first_question",
+        "second_question",
+        "start",
+        "end",
+        "metric",
+        "amount",
+    ),
+    [
+        (
+            "product_performance",
+            "get_product_performance",
+            "这款近 7 天表现怎样？",
+            "近一个月呢",
+            "2026-09-27",
+            "2026-10-26",
+            "revenue",
+            Decimal("130"),
+        ),
+        (
+            "product_promotion",
+            "get_product_promotion",
+            "截至2026-10-24这款近7天推广怎样？",
+            "那过去一个月呢？",
+            "2026-09-25",
+            "2026-10-24",
+            "spend",
+            Decimal("33"),
+        ),
+    ],
+)
+def test_period_only_followup_preserves_verified_product_and_topic(
+    published, report_kind, tool, first_question, second_question, start, end, metric, amount
+):
+    from app.modules.assistant.queries import search_products
+
+    (product,) = search_products(published, "123", shop_id=SHOP)
+    agent = chat.build_agent(settings())
+
+    def ask(question, scope, history=()):
+        def model(messages, info):
+            has_read = any(
+                isinstance(part, ToolReturnPart) for message in messages for part in message.parts
+            )
+            if info.function_tools and not has_read:
+                # 复现模型主动填入没有出现在二问里的日期。
+                dates = {"date_from": "2026-10-01", "date_to": end} if history else {}
+                return ModelResponse(parts=[ToolCallPart(tool, dates)])
+            return ModelResponse(parts=[TextPart("已按实际覆盖核对。")])
+
+        run = chat.QueryRun(published, chat.ChatScope(**scope), question)
+        with agent.override(model=FunctionModel(model)):
+            return asyncio.run(chat.answer_question(agent, question, "商品数据", history, run))
+
+    selection = dict(domain="products", listing_id=product["listing_id"], shop_id=SHOP)
+    first = ask(first_question, selection)
+    assert first["status"] == "answered"
+    (original,) = first["reports"]
+    assert original["kind"] == report_kind and original["period"]["date_to"] == end
+    history = [
+        PriorTurn(
+            page="商品数据",
+            question=first_question,
+            answer=first["answer"],
+            product_query={
+                "kind": original["kind"],
+                "listing_id": original["product"]["listing_id"],
+                "shop_id": original["product"]["shop_id"],
+                "date_to": original["period"]["date_to"],
+            },
+        )
+    ]
+    result = ask(second_question, {**selection, **first["query_context"]}, history)
+    assert result["status"] == "answered"
+    (report,) = result["reports"]
+    assert report["kind"] == report_kind and report["product"] == product
+    assert (report["period"]["date_from"], report["period"]["date_to"]) == (start, end)
+    assert report["coverage"]["current"]["expected_days"] == 30
+    assert Decimal(next(m["current"] for m in report["metrics"] if m["key"] == metric)) == amount
+    assert result["usage"]["requests"] == 1 and result["usage"]["tool_calls"] == 0
 
 
 def test_partial_product_subtotal_survives_stricter_comparison(sales_pg, tmp_path):

@@ -123,7 +123,8 @@ rule_definitions的view按实际业务选，keyword只用具体规则名或ID，
 历史回答只是对话语境，不能充当已验证数据；上一轮未解决的状态也不能当成事实。
 规则来自看板，核查建议与已证实原因分开。
 没有推广记录只说明本次查询缺少可评估的投放数据，不能据此断定没有投放、推广无效或成交与推广无关。
-沿用已选日期。用户问当前期间时选 selected，其他追问选 default；明确的近日天数由服务端执行。
+沿用已选日期。用户问当前期间时选 selected，其他追问选 default。
+近一个月、近几天、上个月等由服务端换算，可省略工具日期，继续使用上轮已核实的商品和业务主题。
 提问涉及哪天、走势、图表、单日高低时，daily_metrics 指定所需指标以取得每天读数。
 用户明确写出完整起止日期时可给 date_from 和 date_to。说明本期、比较期、实际覆盖及关键读数，
 只在口径和证据允许时下结论。诊断若采用独立窗口请写明。库存、售后归因等无工具的事项说明缺口。
@@ -142,9 +143,16 @@ logger = logging.getLogger("uvicorn.error.assistant")
 Identifier = Annotated[str, Field(min_length=1, max_length=160)]
 PeriodChoice = Literal["default", "selected"]
 RECENT_AMOUNT = re.compile(
-    r"(?:最近|近|过去|最后|此前)\s*([0-9一二两三四五六七八九十百]+)\s*(?:个)?(天|日|周|星期)"
-    r"|(?:last|past)\s+(\d+)\s+(days?|weeks?)",
+    r"(?:最近|近|过去|最后|此前)\s*(?:的\s*)?(?:"
+    r"([0-9一二两三四五六七八九十百]+)\s*(?:个\s*)?(天|日|周|星期|月(?!\s*\d))"
+    r"|(?:个\s*)?(?:周|星期))"
+    r"|(?:last|past)\s+(\d+)\s+(days?|weeks?|months?)\b",
     re.I,
+)
+CALENDAR_PERIOD = re.compile(r"上(?:个?月|周|星期)|本月|这个月|当月|本周|这周")
+PERIOD_FOLLOWUP = re.compile(
+    r"(?:那(?:么)?[，,]?\s*)?(?:(?:再(?:看|查)(?:一下)?|改成|换成)\s*)?"
+    r"(?:(?:这款|同款)\s*)?(?P<period>.+?)\s*(?:呢|怎么样|如何)?\s*[？?。！!]*"
 )
 # “今天要不要调预算”里的今天修饰执行动作；“今天的花费”才限定取数日期。
 ACTION_TODAY = re.compile(
@@ -170,10 +178,11 @@ PromotionDay = Literal["spend", "revenue", "roi", "impressions", "clicks", "ctr"
 def recent_days(question: str) -> int | None:
     match = RECENT_AMOUNT.search(question)
     if not match:
-        if re.search(r"(?:最近|近|过去)(?:一?个?)?(?:周|星期)", question):
-            return 7
         return None
     number, unit = match.group(1, 2) if match[1] else match.group(3, 4)
+    if number is None:
+        return 7
+    unit = unit.lower()
     if number.isascii():
         count = int(number) if len(number) <= 3 else 100
     else:
@@ -186,7 +195,9 @@ def recent_days(question: str) -> int | None:
             count = (digits.index(tens) if tens else 1) * 10 + (digits.index(ones) if ones else 0)
         else:
             count = 100
-    return count * 7 if unit in ("周", "星期") or unit.lower().startswith("week") else count
+    if unit in ("月", "month", "months"):
+        return count * 30
+    return count * 7 if unit in ("周", "星期", "week", "weeks") else count
 
 
 class ExplanationContext(BaseModel):
@@ -273,6 +284,7 @@ def within_month_range(question: str, today: date) -> tuple[date, date] | None:
     other = question[: match.start()] + question[match.end() :]
     if (
         UNRESOLVED_PERIOD.search(other)
+        or CALENDAR_PERIOD.search(other)
         or re.search(r"昨天|昨日|今天|今日|\d{1,2}月", other)
         or recent_days(other)
     ):
@@ -414,10 +426,12 @@ class QueryRun:
         *,
         max_days=31,
         referenced=False,
+        rolling_end=None,
     ):
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
         days = recent_days(self.question)
         period_text = ACTION_TODAY.sub("", self.question)
-        if found := within_month_range(period_text, datetime.now(ZoneInfo("Asia/Shanghai")).date()):
+        if found := within_month_range(period_text, today):
             return *found, 7
         yesterday = re.search(r"昨天|昨日", period_text)
         complete_dates = list(FULL_DATE.finditer(self.question))
@@ -425,8 +439,12 @@ class QueryRun:
             if not 1 <= days <= max_days:
                 raise Clarify(f"单次最多可查连续{max_days}天，请缩短查询期间。")
             # 同一工具比较一个期间和相邻等长前期，不擅自替换用户同时提到的其他窗口。
-            remainder = FULL_DATE.sub("", self.question)
-            if len(RECENT_AMOUNT.findall(self.question)) > 1 or UNRESOLVED_PERIOD.search(remainder):
+            remainder = RECENT_AMOUNT.sub("", FULL_DATE.sub("", period_text))
+            if (
+                len(RECENT_AMOUNT.findall(self.question)) > 1
+                or UNRESOLVED_PERIOD.search(remainder)
+                or CALENDAR_PERIOD.search(remainder)
+            ):
                 raise Clarify("请指定一个查询期间，系统会和相邻等长的前一期比较。")
             if complete_dates:
                 anchor = complete_dates[0]
@@ -444,8 +462,12 @@ class QueryRun:
             if yesterday:
                 if not AS_OF.search(period_text[: yesterday.start()]):
                     raise Clarify("请指定一个查询期间，系统会和相邻等长的前一期比较。")
-                end = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+                end = today - timedelta(days=1)
                 return end - timedelta(days=days - 1), end, 7
+            if rolling_end is not None:
+                if rolling_end.toordinal() < days:
+                    raise Clarify("请提供有效的截止日期。")
+                return rolling_end - timedelta(days=days - 1), rolling_end, 7
             return None, None, days
         if yesterday:
             if (
@@ -454,34 +476,37 @@ class QueryRun:
                 or re.search(r"今天|今日", period_text)
             ):
                 raise Clarify("请用 YYYY-MM-DD 确认要查询的起止日期。")
-            end = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+            end = today - timedelta(days=1)
             return end, end, 7
         if re.search(r"今天|今日", period_text) and not complete_dates:
-            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
             return today, today, 7
-        if max_days > 31 and not complete_dates:
-            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        if not complete_dates:
             yesterday_date = today - timedelta(days=1)
-            if "今年" in self.question:
+            if max_days > 31 and "今年" in self.question:
                 return today.replace(month=1, day=1), yesterday_date, 7
-            if "去年" in self.question:
+            if max_days > 31 and "去年" in self.question:
                 return date(today.year - 1, 1, 1), date(today.year - 1, 12, 31), 7
-            if re.search(r"本月|这个月|当月", self.question):
+            calendar = CALENDAR_PERIOD.findall(period_text)
+            if len(calendar) > 1:
+                raise Clarify("请指定一个查询期间，系统会和相邻等长的前一期比较。")
+            label = calendar[0] if calendar else None
+            if label in ("本月", "这个月", "当月"):
+                if today.day == 1:
+                    raise Clarify("本月尚无完整经营日，可以查看上个月的数据。")
                 return today.replace(day=1), yesterday_date, 7
-            if re.search(r"上个月|上月", self.question):
+            if label in ("上个月", "上月"):
                 last_month = today.replace(day=1) - timedelta(days=1)
                 return last_month.replace(day=1), last_month, 7
-            if re.search(r"上周|上星期", self.question):
+            if label in ("上周", "上星期"):
                 last_week = today - timedelta(days=today.weekday() + 1)
                 return last_week - timedelta(days=6), last_week, 7
-            if re.search(r"本周|这周", self.question):
+            if label in ("本周", "这周"):
                 monday = today - timedelta(days=today.weekday())
                 if monday > yesterday_date:
                     raise Clarify("本周尚无完整经营日，请指定之前的期间。")
                 return monday, yesterday_date, 7
         if period_text != self.question and not complete_dates and start is not None:
             # 模型可能把行动日也填进工具日期；显式取数日期已由上述分支优先处理。
-            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
             if start == end == today:
                 start = end = None
         if start is not None or end is not None:
@@ -509,6 +534,32 @@ class QueryRun:
         ):
             return None, None, 7
         return self.scope.date_from, self.scope.date_to, 7
+
+    def product_period_followup(self, history):
+        """上一轮有唯一单款报告且本轮只改期间时复用相同商品与查询类型。"""
+        if not history or self.scope.candidate_confirmed:
+            return None
+        previous = history[-1]
+        ref = getattr(previous, "product_query", None)
+        if ref is None or getattr(previous, "status", "answered") != "answered":
+            return None
+        match = PERIOD_FOLLOWUP.fullmatch(self.question.strip())
+        if not match:
+            return None
+        period = match["period"]
+        if not (
+            RECENT_AMOUNT.fullmatch(period)
+            or CALENDAR_PERIOD.fullmatch(period)
+            or period in ("昨天", "昨日", "今天", "今日")
+        ):
+            return None
+        if self.scope.listing_id:
+            identity = self.scope.listing_id, self.scope.shop_id
+        elif self.scope.risk_reference:
+            identity = self.scope.risk_reference.listing_id, self.scope.risk_reference.shop_id
+        else:
+            return None
+        return ref if identity == (ref.listing_id, ref.shop_id) else None
 
     def date_mentioned(self, day: date) -> bool:
         # 新区间必须能在本轮问题中找到完整日期，避免模型自行填入年份。
@@ -729,7 +780,7 @@ class QueryRun:
                 result.update(requested)
         return result
 
-    async def read(self, kind, period, start, end, daily_metrics):
+    async def read(self, kind, period, start, end, daily_metrics, *, rolling_end=None):
         if self.subject is None and self.scope.listing_id:
             await self.resolve_pinned()
         product = self.subject
@@ -738,7 +789,7 @@ class QueryRun:
         if product is None:
             return {"status": "product_required", "message": "请先从用户问题中定位商品。"}
         start, end, days = self.dates(
-            period, start, end, referenced=product is self.referred_subject
+            period, start, end, referenced=product is self.referred_subject, rolling_end=rolling_end
         )
         if start is not None and (end - start).days >= 31:
             raise Clarify("单次最多可查连续31天，请缩短所选期间。")
@@ -1163,6 +1214,13 @@ async def answer_question(agent, question, page, history, deps: QueryRun) -> dic
             mixed_forecast = data
             deps.emit_text(data["answer"])
             background = "\n本题预测已由服务器交付，只查询问题中其余业务的对应报告。"
+        elif prior := deps.product_period_followup(history):
+            data = await deps.read(prior.kind, "default", None, None, [], rolling_end=prior.date_to)
+            data.pop("rules", None)
+            deps.answer_from_reports = True
+            background = "\n同一商品按新期间已取得上轮同类指标：" + json.dumps(
+                data, ensure_ascii=False
+            )
         direct = await target_answer(deps) if not background else None
         if direct is not None:
             deps.usage = dict(input_tokens=0, output_tokens=0, requests=0, tool_calls=0)

@@ -979,7 +979,7 @@ it("单款追问通用看板后保留已选款与完整对话，明确无证据�
   expect(screen.getByLabelText(/测试商品甲 · 甲店/)).toBeTruthy();
 });
 
-it("单款七天切到销售三十天后，继续追问采用最近确认期间", async () => {
+it("单款报告随追问传递，切到店铺销售后继续追问采用销售期间", async () => {
   const performance = {
     kind: "product_performance",
     product,
@@ -1031,9 +1031,17 @@ it("单款七天切到销售三十天后，继续追问采用最近确认期间"
   ask("看看这款近7天");
   await screen.findByText("七天商品经营");
   ask("店铺近30天销售呢");
+  expect(JSON.parse(request.mock.calls[1][1].body).history.at(-1).product_query).toEqual({
+    kind: "product_performance",
+    listing_id: product.listing_id,
+    shop_id: product.shop_id,
+    date_to: "2026-11-20",
+  });
   await screen.findByText("三十天店铺销售");
   ask("退款呢");
-  expect(JSON.parse(request.mock.calls[2][1].body).context).toMatchObject({
+  const afterSwitch = JSON.parse(request.mock.calls[2][1].body);
+  expect(afterSwitch.history.at(-1).product_query).toBeUndefined();
+  expect(afterSwitch.context).toMatchObject({
     domain: "sales",
     date_from: "2026-10-22",
     date_to: "2026-11-20",

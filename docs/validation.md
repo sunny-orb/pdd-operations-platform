@@ -4,7 +4,7 @@
 
 ## 验证记录索引
 
-[单款商品连续变更期间的线上复现与本地验收](validation/2026-11-30.md#assistant-product-period-followup) · [店铺销售筛选跟随与指定日期](validation/2026-11-30.md#assistant-page-date-scope)（2026-11-30）。
+[单款商品连续变更期间的线上复现与本地验收](validation/2026-11-30.md#assistant-product-period-followup) · [店铺销售筛选跟随与指定日期](validation/2026-11-30.md#assistant-page-date-scope) · [生产验收](validation/2026-11-30.md#assistant-period-production)（2026-11-30）。
 
 [商品地区历史增长的根因、14 来源检查与测试](validation/2026-11-28.md#product-region-row-limit) · [正式上线、补收及连续同步验收](validation/2026-11-28.md#product-region-growth-production)（2026-11-28，已上线，M3-ISS-12 关闭）。
 

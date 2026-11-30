@@ -4,7 +4,7 @@
 
 ## 当前任务与范围
 
-- [x] 11/30 本地修复单款助手的「近一个月呢」等期间追问，Chrome 已实测，待发布。[验收](docs/validation/2026-11-30.md#assistant-product-period-followup)
+- [x] 11/30 单款助手的口语期间追问已随 `36b33fd` 上线，连续追问和页面日期跟随已在正式站点验收。[生产验收](docs/validation/2026-11-30.md#assistant-period-production)
 
 - [x] 11/28 历史增长修复 b569bae 已经正式 CI/CD 上线，当前 f4e2551 包含该修复；原来源行预算未提高。14 来源同类检查、真实 PG 规模/归档/旧版保护和完整前端 580／后端 2,342 项测试通过。生产补收 10,307 条至 11/27，商品地区连续三次接收成功，其他受影响来源及 RPA 重复接收通过；14 来源、3 项平台处理可用，Worker 连续十轮正常，M3-ISS-12 关闭。[生产验收](docs/validation/2026-11-28.md#product-region-growth-production)
 

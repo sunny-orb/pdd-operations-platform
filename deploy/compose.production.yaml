@@ -6,6 +6,7 @@ x-api: &api
       format: raw
   environment:
     APP_ENV: production
+  extra_hosts: ["pg.kktree.cn=172.29.37.11"]
   networks: [app]
   init: true
   logging:

@@ -51,6 +51,34 @@ def test_gateway_config_routes_unique_slot_and_retains_shared_assets():
     assert "a" * 40 in config and "pdd-release" in config
 
 
+def test_business_pg_route_is_scoped_to_database_clients(tmp_path, monkeypatch):
+    mapping = ["pg.kktree.cn=172.29.37.11"]
+    project = SimpleNamespace(
+        root=tmp_path, project_name="pdd-operations-production", domain="pdd-operations.kktree.cn"
+    )
+    for slot in ("blue", "green"):
+        services = module().compose_config(
+            project, manifest(), slot=slot, gateway_image=manifest()["web"]
+        )["services"]
+        assert services["api_" + slot].get("extra_hosts") == mapping
+        assert services["database"].get("extra_hosts") == mapping
+        assert not services["gateway"].get("extra_hosts")
+
+    runtime = tmp_path / "runtime.env"
+    runtime.touch()
+    monkeypatch.setenv("RUNTIME_ENV_FILE", str(runtime))
+    monkeypatch.setenv("WORKER_IMAGE", manifest()["worker"])
+    services = json.loads(subprocess.check_output([
+        "docker", "compose", "--env-file", str(ROOT / "deploy/.env.example"),
+        "-f", str(ROOT / "deploy/compose.production.yaml"),
+        "-f", str(ROOT / "deploy/compose.sync.yaml"), "--profile", "*",
+        "config", "--format", "json",
+    ]))["services"]
+    for name in ("api", "database", "worker"):
+        assert services[name].get("extra_hosts") == mapping
+    assert not services["web"].get("extra_hosts")
+
+
 def test_generated_compose_only_uses_existing_networks_and_fixed_mounts(tmp_path):
     project = SimpleNamespace(
         root=tmp_path, project_name="pdd-operations-production", domain="pdd-operations.kktree.cn"

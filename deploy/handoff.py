@@ -474,6 +474,7 @@ def compose_config(project, manifest, *, slot, gateway_image):
         "image": manifest["api"],
         "env_file": [{"path": str(project.root / ".env.runtime"), "format": "raw"}],
         "environment": {"APP_ENV": "production"},
+        "extra_hosts": ["pg.kktree.cn=172.29.37.11"],
         "networks": ["app"],
         # 只有gateway是入口；不依赖共享Docker provider的exposedByDefault设置。
         "labels": {"traefik.enable": "false"},

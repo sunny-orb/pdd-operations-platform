@@ -111,10 +111,10 @@ def decimal_fields(row, fields, *, exponent=False):
         for key in fields
     )
 
-def check_product_day(query):
+def check_product_overview(query):
     data = homepage_data('products/overview', query)
     revenue = data.get('metrics', {}).get('revenue')
-    expected = dict(start=query['date_to'], end=query['date_to'])
+    expected = dict(start=query['date_from'], end=query['date_to'])
     check_result(
         data.get('comparison_periods', {}).get('current') == expected
         and decimal_fields(revenue, ('value', 'mom', 'yoy'), exponent=True)
@@ -158,10 +158,18 @@ def check_products(prepared, checks):
             and 'value' in revenue and revenue['value'] is None
         )
     elif not prepared or daily != query:
-        get('/api/v1/products/overview', query)
+        main = get('/api/v1/products/overview', query)['data']
+        if prepared and sys.argv[1:] != ['--rollback']:
+            # 已准备的默认总览同时提供真实店铺，另取一项带筛选的完整结果。
+            shop = next((
+                item['shop_id'] for item in main.get('brief', {}).get('products', [])
+                if isinstance(item.get('shop_id'), str) and item['shop_id']
+            ), None)
+            if shop:
+                check_product_overview(dict(query, shop_id=shop))
     compatible(get('/api/v1/products/scores', query))
     if prepared and has_current:
-        checks.extend(((check_product_day, daily), (check_risks, query)))
+        checks.extend(((check_product_overview, daily), (check_risks, query)))
 
 def check_promotion_day(daily):
     overview = homepage_data('promotion/overview', daily)

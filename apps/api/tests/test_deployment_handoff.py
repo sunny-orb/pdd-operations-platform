@@ -648,6 +648,8 @@ def probe_api(monkeypatch):
         route = parsed.path.removeprefix("/api/v1/").lstrip("/")
         query = dict(urllib.parse.parse_qsl(parsed.query))
         key = route + (":" + query["detail"] if "detail" in query else "")
+        if route == "products/overview" and "shop_id" in query:
+            key += ":shop"
         calls.append((key, query))
         value = responses[key]
         if callable(value):
@@ -660,6 +662,35 @@ def probe_api(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", read)
     return SimpleNamespace(responses=responses, calls=calls)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_preflight_checks_one_real_scope_from_the_default_product_board(probe_api, available):
+    default = probe_api.responses["products/overview"]
+    default["data"]["brief"] = {"products": [{"shop_id": "191467219"}]}
+    period = {"start": "2026-10-14", "end": "2026-11-13"}
+    probe_api.responses["products/overview:shop"] = (
+        {
+            "meta": default["meta"],
+            "data": {**default["data"], "comparison_periods": {"current": period}},
+        }
+        if available
+        else 503
+    )
+    if available:
+        exec(module().BUSINESS_PROBE, {})
+    else:
+        with pytest.raises(urllib.error.HTTPError) as failed:
+            exec(module().BUSINESS_PROBE, {})
+        assert failed.value.code == 503
+    assert [args for route, args in probe_api.calls if route == "products/overview:shop"] == [
+        {
+            "date_from": period["start"],
+            "date_to": period["end"],
+            "shop_id": "191467219",
+            "data_version": "product-v1",
+        }
+    ]
 
 
 @pytest.mark.parametrize("status, expected_meta_calls", [(409, 2), (503, 1)])

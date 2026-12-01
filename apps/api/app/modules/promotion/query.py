@@ -140,16 +140,20 @@ def matches(info, q, ignore=""):
     )
 
 
+def matching_product_ids(repo, q, start, end, ignore=""):
+    """纯店铺只读该期间的店铺商品身份；有资料或名称条件时仍按原窗口解析。"""
+    if not any((q.category, q.level, q.operator, q.keyword, q.products)):
+        return repo.listing_ids_in_window(start, end, shop="" if ignore == "shop" else q.shop)
+    info = window_labels(repo, start, end)
+    return sorted(lid for lid, item in info.items() if matches(item, q, ignore))
+
+
 def select(repo, q, *, ignore="", date_scope=True, windows=None, metrics_only=False):
     if windows is None and date_scope:
         windows = [(q.start, q.end)]
     if repo.mode == "store":
         return repo.store_rows_for_windows(windows, q.shop, q.channel)
-    if metrics_only and not any(q.product_filter_key):
-        ids = repo.listing_ids_in_window(q.start, q.end)
-        return repo.rows_for_windows(windows, listing_ids=ids, metrics_only=True)
-    info = window_labels(repo, q.start, q.end)
-    ids = {lid for lid, item in info.items() if matches(item, q, ignore)}
+    ids = matching_product_ids(repo, q, q.start, q.end, ignore)
     return repo.rows_for_windows(windows, listing_ids=ids, metrics_only=metrics_only)
 
 
@@ -176,12 +180,7 @@ def coverage(repo, q, rows):
         # 固定来源范围中符合身份/资料的对象；不按某一天无行把对象从覆盖分母移除。
         key = q.product_filter_key
         if key not in repo.coverage_member_cache:
-            if any(key):
-                info = window_labels(repo, repo.start, repo.end)
-                members = sorted(lid for lid, item in info.items() if matches(item, q))
-            else:
-                members = repo.listing_ids_in_window(repo.start, repo.end)
-            repo.coverage_member_cache[key] = members
+            repo.coverage_member_cache[key] = matching_product_ids(repo, q, repo.start, repo.end)
         members = repo.coverage_member_cache[key]
         actual = {(r["date"], r["listing_id"]) for r in rows}
         missing = [
@@ -554,8 +553,7 @@ def days(repo, q):
     else:
         ids = None
         if any(q.product_filter_key):
-            info = window_labels(repo, q.start, q.end)
-            ids = [lid for lid, item in info.items() if matches(item, q)]
+            ids = matching_product_ids(repo, q, q.start, q.end)
         totals = repo.daily_product_totals(q.start, q.end, ids)
         items = [dict(date=row["date"], **day_item([row])) for row in totals]
     total_rows = len(items)

@@ -165,6 +165,11 @@ def source_timeliness(source, checkpoint, now):
     """按昨日首次见到前一业务日记录的钟点加一小时，与今日同源核对证据比较。"""
     if source.kind != "daily":
         return {"state": "not_applicable"}
+    return daily_timeliness(checkpoint, now)
+
+
+def daily_timeliness(checkpoint, now):
+    """调度和页面基于同一组昨日首次见数与今日实查证据判断日报时效。"""
     required = now.astimezone(ZONE).date() - timedelta(days=1)
     saved = checkpoint.get("platform_snapshot", {}).get("daily_arrivals", {})
     current = _saved_stamps(saved, required)

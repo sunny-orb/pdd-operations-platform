@@ -1,6 +1,7 @@
 """固定时点策略与真实PG状态机；上游边界注入，事务和锁使用真实PG。"""
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,6 +12,195 @@ pytest_plugins = ["tests.sales_pg_support"]
 
 def at(value):
     return datetime.fromisoformat("2026-11-04T" + value).replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_delayed_day_checked_between_slots_and_received_when_directly_present(
+    sales_pg, withdrawn, monkeypatch
+):
+    from app.jobs.project_sync import read_schedule
+    from app.jobs.source_schedule import run_scheduled_sources
+    from app.modules.data_status import repository
+    from app.modules.data_status.catalog import SOURCES
+    from app.modules.data_status.timeliness import source_timeliness
+
+    current = at("09:40")
+    present = True
+    probes = []
+    receipts = []
+    runs = []
+
+    def probe():
+        probes.append(current)
+        confirmed = present and (not withdrawn or len(probes) != 6)
+        return {
+            "basis": "warehouse_web_metadata",
+            "table_id": "fixture",
+            "updated_at": "2026-11-04 09:30:00",
+            "upstream_day": {
+                "date": (current.date() - timedelta(days=1)).isoformat(),
+                "present": confirmed,
+            },
+        }
+
+    def sync(ids, connection):
+        runs.append(ids)
+        if ids:
+            receipts.append((ids, current))
+        return dict.fromkeys(ids, True)
+
+    def run():
+        return run_scheduled_sources(sales_pg, {"shop_daily": probe}, sync, now=current)
+
+    run()
+    current = at("10:50") + timedelta(days=1)
+    present = False
+    run()
+    assert len(probes) == 3 and len(receipts) == 1
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, timezone=None):
+            return current.astimezone(timezone)
+
+    monkeypatch.setattr(repository, "datetime", Clock)
+    schedule = read_schedule(Path(__file__).resolve().parents[3] / "config/sync.toml")
+    sources = repository.read_status(sales_pg, source_schedule=schedule)["data"]["sources"]
+    shop_daily = next(item for item in sources if item["id"] == "shop_daily")
+    assert shop_daily["upstream"]["next_check_at"] == current + timedelta(minutes=30)
+    assert shop_daily["timeliness"]["state"] == "delayed"
+    current += timedelta(minutes=29, seconds=59)
+    assert run()["checked"] == 0
+    current += timedelta(seconds=1)
+    assert run()["checked"] == 1
+    assert len(probes) == 4 and len(receipts) == 1
+    assert len(runs) == 2
+    assert run()["checked"] == 0
+    current += timedelta(minutes=30)
+    present = True
+    assert run()["checked"] == 1
+    assert len(probes) == 6 and receipts[-1] == (("shop_daily",), current)
+    with sales_pg.connect() as c:
+        row = c.execute(sa.text("SELECT * FROM public.source_checkpoints")).mappings().one()
+    source = next(item for item in SOURCES if item.id == "shop_daily")
+    timing = source_timeliness(source, row, current)
+    assert timing["state"] == "updated" and timing["arrival_timing"] == "confirmed_late"
+    assert row["scheduled_slot_at"] == at("10:50") + timedelta(days=1)
+    if withdrawn:
+        assert row["error_code"] == "SOURCE_CHANGED_DURING_SYNC"
+        initial_receipt = row["accepted_at"]
+        current += timedelta(minutes=4, seconds=59)
+        assert run()["checked"] == 0
+        current += timedelta(seconds=1)
+        present = False
+        assert run()["checked"] == 1
+        assert len(probes) == 7 and len(receipts) == 2
+        with sales_pg.connect() as c:
+            row = c.execute(sa.text("SELECT * FROM public.source_checkpoints")).mappings().one()
+        assert row["accepted_at"] == initial_receipt
+        assert row["error_code"] == "SOURCE_CHANGED_DURING_SYNC"
+        current += timedelta(minutes=5)
+        present = True
+        assert run()["checked"] == 1
+        assert len(probes) == 9 and len(receipts) == 3
+    else:
+        assert row["error_code"] is None
+        current += timedelta(minutes=30)
+        assert run()["checked"] == 0
+
+
+def test_last_regular_slot_receives_late_day_with_unchanged_catalog_timestamp(sales_pg):
+    from app.jobs.source_schedule import run_scheduled_sources
+
+    code = "shop_daily"
+    receipts = []
+    for stamp, present in (
+        (at("09:40"), True),
+        (at("15:10") + timedelta(days=1), False),
+        (at("15:40") + timedelta(days=1), False),
+        (at("16:10") + timedelta(days=1), True),
+    ):
+        observation = {
+            "basis": "warehouse_web_metadata",
+            "table_id": "fixture",
+            "updated_at": "2026-11-04 09:30:00",
+            "upstream_day": {
+                "date": (stamp.date() - timedelta(days=1)).isoformat(),
+                "present": present,
+            },
+        }
+
+        def sync(ids, connection, stamp=stamp):
+            if ids:
+                receipts.append(stamp)
+            return dict.fromkeys(ids, True)
+
+        run_scheduled_sources(
+            sales_pg, {code: lambda observation=observation: observation}, sync, now=stamp
+        )
+    assert receipts == [at("09:40"), at("16:10") + timedelta(days=1)]
+
+
+def test_daily_receipt_waits_for_evidence_through_weekly_manual_and_next_day(sales_pg):
+    from app.jobs.source_schedule import run_scheduled_sources
+
+    code = "shop_daily"
+    sunday = timedelta(days=4)
+    initial = at("09:40") + sunday - timedelta(days=1)
+    receipts = []
+    present = False
+    retract_at = at("15:40") + sunday
+
+    def probe():
+        return {
+            "revision": "unchanged",
+            "upstream_day": {
+                "date": (current.date() - timedelta(days=1)).isoformat(),
+                "present": present,
+            },
+        }
+
+    def sync(ids, connection):
+        nonlocal present
+        if ids:
+            receipts.append(current)
+            if current == retract_at:
+                present = False
+        return dict.fromkeys(ids, True)
+
+    def run(stamp, seen=False, *, force=False):
+        nonlocal current, present
+        current, present = stamp, seen
+        return run_scheduled_sources(sales_pg, {code: probe}, sync, now=current, force=force)
+
+    def checkpoint():
+        with sales_pg.connect() as c:
+            return c.execute(sa.text("SELECT * FROM source_checkpoints")).mappings().one()
+
+    current = initial
+    run(initial, True)
+    run(at("15:10") + sunday)
+    assert run(retract_at, True)["pending"] == 1
+    run(at("16:10") + sunday)
+    weekly = at("17:00") + sunday
+    assert run(weekly)["sources"] == [code]
+    with sales_pg.connect() as c:
+        assert c.scalar(sa.text("SELECT status FROM source_reconciliations")) == "succeeded"
+    forced = weekly + timedelta(minutes=10)
+    assert run(forced, force=True)["sources"] == [code]
+    assert receipts == [initial, retract_at, weekly, forced]
+    following = at("00:01") + sunday + timedelta(days=1)
+    assert run(following)["checked"] == 0
+    assert run(at("08:30") + sunday + timedelta(days=1))["pending"] == 1
+    row = checkpoint()
+    assert row["accepted_at"] == initial
+    assert row["error_code"] == "SOURCE_CHANGED_DURING_SYNC"
+    assert row["platform_snapshot"]["pending_daily_receipt"] == initial.date().isoformat()
+    stable = at("09:40") + sunday + timedelta(days=1)
+    assert run(stable, True)["pending"] == 0
+    row = checkpoint()
+    assert row["accepted_at"] == stable
+    assert "pending_daily_receipt" not in row["platform_snapshot"]
 
 
 @pytest.mark.parametrize("fixed", [True, False])

@@ -415,9 +415,15 @@ class Repository:
         }
 
     def overview_rows(self, start, end, *, listing_ids=None):
-        """默认总览按完整身份批量读取原值，指定候选时只读候选的事实。"""
+        """总览按身份分批传输原值；各经营窗先约束候选，再按原顺序还原每条事实。"""
+        where = "dataset_version_id=:version AND business_date BETWEEN :start AND :end"
+        params = dict(version=self.params["product_daily"], start=start, end=end)
         if listing_ids is not None:
-            return self.rows(start, end, listing_ids=listing_ids, include_identity=False)
+            candidates = tuple(listing_ids)
+            if not candidates:
+                return []
+            where += " AND " + read_queries.LISTING_FILTER
+            params.update(read_queries.listing_filter(candidates))
         return grouped_listing_facts(
             self.c,
             table="read_product_daily_facts",
@@ -433,8 +439,8 @@ class Repository:
                 "product_revenue",
             ),
             order="business_date,source_shop_id,source_product_id,source_row_key",
-            where="dataset_version_id=:version AND business_date BETWEEN :start AND :end",
-            params=dict(version=self.params["product_daily"], start=start, end=end),
+            where=where,
+            params=params,
         )
 
     def rows(

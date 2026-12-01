@@ -24,11 +24,15 @@ from app.modules.data_status.schedule_policy import (
     WAREHOUSE_TIMES,
     due_sources,
     first_reconciliation,
+    late_day_check_at,
+    late_receipt_day,
     next_reconciliation,
+    pending_daily_receipt,
     source_retry_at,
     source_times,
     unconfirmed_receipt,
 )
+from app.modules.data_status.timeliness import direct_day_check
 from app.modules.database_residency import deferred_reason
 
 
@@ -168,6 +172,8 @@ def run_scheduled_sources(
             legacy_tasks = read_legacy_tasks(c) if cycles else {}
         observed, selected, ordinary, weekly = {}, [], {}, {}
         regular_codes = set()
+        direct_arrivals = {}
+        late_checks = set()
         gaps = DailyGapRepair(None if force else gap_candidates, warehouse_times, clock)
 
         def observe(code, *, ordinary_check):
@@ -196,7 +202,9 @@ def run_scheduled_sources(
                     )
                 prior = dict(prior, sync_status="failed", sync_finished_at=started)
             fixed = _ordinary_slot(prior, slot, started)
-            retry_at = source_retry_at(prior)
+            retry_at = source_retry_at(prior, now=started)
+            late_check_at = late_day_check_at(code, prior, started, warehouse_times)
+            late_due = late_check_at is not None and started >= late_check_at
             cycle = cycles.get(code)
             weekly_retry_at = (
                 next_reconciliation(cycle, reconciliation_time, reconciliation_retry_seconds)
@@ -213,6 +221,7 @@ def run_scheduled_sources(
                     fixed
                     or retry_at is not None
                     and bool(source_times(code, warehouse_times, feishu_times))
+                    or late_due
                 )
             )
             weekly_slot = (
@@ -268,11 +277,33 @@ def run_scheduled_sources(
             before = observe(code, ordinary_check=regular)
             observed[code] = before
             digest = before.get("observed_fingerprint")
-            if force or (
-                regular and _needs_receipt(prior, digest, legacy_tasks.get(code), started)
+            confirming = pending_daily_receipt(prior) is not None
+            target = late_receipt_day(code, prior, started) if regular else None
+            day_check = direct_day_check(before, before["checked_at"]) if target else None
+            arrived = bool(day_check and day_check[:2] == (target, True))
+            if regular and confirming and not arrived and before["check_status"] == "succeeded":
+                # 保留原接收标记。实查业务日仍不稳定时，下一轮只继续确认。
+                with c.begin():
+                    store.write(c, code, error_code="SOURCE_CHANGED_DURING_SYNC")
+            just_late_check = late_due and not fixed and retry_at is None
+            if not force and (just_late_check or confirming and not fixed):
+                late_checks.add(code)
+            if (
+                force
+                or arrived
+                or (
+                    regular
+                    and not confirming
+                    and not just_late_check
+                    and _needs_receipt(prior, digest, legacy_tasks.get(code), started)
+                )
             ):
                 ordinary[code] = clock()
+                if arrived:
+                    direct_arrivals[code] = target
                 with c.begin():
+                    if arrived:
+                        store.write_pending_daily_receipt(c, code, target)
                     store.write(
                         c,
                         code,
@@ -291,20 +322,23 @@ def run_scheduled_sources(
                 count = len(gaps.failures)
                 return {"status": "partial", "checked": count, "failed": count, "sources": []}
             return {"status": "checked", "checked": 0, "sources": []}
-        try:
-            repair_options = (
-                {"repair_dates": gaps.dates, "repair_only": gaps.dates.keys() - ordinary.keys()}
-                if gaps.dates
-                else {}
-            )
-            results = synchronize(tuple(selected), c, **repair_options)
-        except Exception as exc:
-            reason = deferred_reason(exc)
-            results = (
-                {"_deferred": {code: reason for code in selected}}
-                if reason
-                else {"_processing_failed": True}
-            )
+        only_late_checks = not selected and late_checks == observed.keys()
+        results = {}
+        if not only_late_checks:
+            try:
+                repair_options = (
+                    {"repair_dates": gaps.dates, "repair_only": gaps.dates.keys() - ordinary.keys()}
+                    if gaps.dates
+                    else {}
+                )
+                results = synchronize(tuple(selected), c, **repair_options)
+            except Exception as exc:
+                reason = deferred_reason(exc)
+                results = (
+                    {"_deferred": {code: reason for code in selected}}
+                    if reason
+                    else {"_processing_failed": True}
+                )
         deferred = results.get("_deferred", {})
         weekly_failed = set()
         for code in selected:
@@ -312,9 +346,16 @@ def run_scheduled_sources(
             accepted = before.get("observed_fingerprint")
             succeeded = bool(results.get(code)) and code not in deferred
             after = observe(code, ordinary_check=code in ordinary) if succeeded else {}
-            stable = bool(accepted and after.get("observed_fingerprint") == accepted)
             finished = clock()
+            direct_day = direct_arrivals.get(code)
+            confirmed = direct_day_check(after, finished) if direct_day else None
+            stable = bool(accepted and after.get("observed_fingerprint") == accepted)
             prior = previous.get(code, {})
+            confirming = pending_daily_receipt(prior) is not None
+            stable_ordinary = stable and (
+                (direct_day is None and not confirming)
+                or bool(confirmed and confirmed[:2] == (direct_day, True))
+            )
             with c.begin():
                 gaps.finish(c, code, stable)
                 if code in ordinary:
@@ -332,18 +373,20 @@ def run_scheduled_sources(
                             sync_status="succeeded" if succeeded else "failed",
                             sync_finished_at=finished,
                         )
-                        if stable:
+                        if stable_ordinary:
                             values.update(accepted_fingerprint=accepted, accepted_at=finished)
+                            if direct_day:
+                                store.write_pending_daily_receipt(c, code, None)
                         if not succeeded:
                             values["error_code"] = safe_failure_code(
                                 results.get("_errors", {}).get(code)
                             )
-                        elif not stable and after.get("observed_fingerprint"):
+                        elif not stable_ordinary and after.get("observed_fingerprint"):
                             values["error_code"] = "SOURCE_CHANGED_DURING_SYNC"
                         store.write(c, code, **values)
                 if code in weekly:
                     weekly_slot, attempted = weekly[code]
-                    if stable and code not in ordinary:
+                    if stable and code not in ordinary and not confirming:
                         # 稳定证据可接受，但只关闭已确认解决的普通失败。
                         values = dict(after, accepted_fingerprint=accepted, accepted_at=finished)
                         if prior.get("error_code") not in (
@@ -398,14 +441,14 @@ def run_scheduled_sources(
                 )
                 if status == "failed":
                     weekly_failed.add(code)
-        from app.modules.data_status.repository import refresh_platform_snapshots
+        if not only_late_checks:
+            from app.modules.data_status.history_coverage import refresh_history_coverage
+            from app.modules.data_status.repository import refresh_platform_snapshots
 
-        refresh_platform_snapshots(c)
-        from app.modules.data_status.history_coverage import refresh_history_coverage
-
-        refresh_history_coverage(
-            c, now=clock(), warehouse_times=warehouse_times, feishu_times=feishu_times
-        )
+            refresh_platform_snapshots(c)
+            refresh_history_coverage(
+                c, now=clock(), warehouse_times=warehouse_times, feishu_times=feishu_times
+            )
         current = store.read(c)
         failures = (
             gaps.failures

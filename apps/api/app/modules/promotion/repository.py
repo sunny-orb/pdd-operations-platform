@@ -314,18 +314,18 @@ class Repository:
             ).scalars()
         )
 
-    def listing_ids_in_window(self, start, end):
-        """只取指定经营窗实际出现的有效商品身份，空筛选无需读取逐行名称和资料。"""
-        return sorted(
-            self.c.execute(
-                sa.text(
-                    "SELECT DISTINCT listing_id FROM public.read_product_promotion_records "
-                    "WHERE dataset_version_id=:v AND period_start BETWEEN :start AND :end "
-                    "AND listing_id IS NOT NULL AND listing_id<>''"
-                ),
-                dict(v=self.versions["product_promotion"]["id"], start=start, end=end),
-            ).scalars()
+    def listing_ids_in_window(self, start, end, *, shop=""):
+        """固定发布版取窗口内实有的店铺商品身份；店铺取事实行上的来源身份。"""
+        query = (
+            "SELECT DISTINCT listing_id FROM public.read_product_promotion_records "
+            "WHERE dataset_version_id=:v AND period_start BETWEEN :start AND :end "
+            "AND listing_id IS NOT NULL AND listing_id<>''"
         )
+        params = dict(v=self.versions["product_promotion"]["id"], start=start, end=end)
+        if shop:
+            query += " AND source_shop_id=:shop"
+            params["shop"] = shop
+        return sorted(self.c.execute(sa.text(query), params).scalars())
 
     def identity_rows(self, start=None, end=None, *, ordered=False, listing_ids=None):
         """仅投影身份与来源名称；已选ID可跨已发布日期回显，不改变日期目录范围。"""

@@ -9,7 +9,7 @@ from sqlalchemy import event
 from app.core.config import Settings
 from app.main import create_app
 from app.modules.product_board import query
-from app.modules.product_board.repository import snapshot, wire
+from app.modules.product_board.repository import Repository, snapshot, wire
 from app.modules.product_board.source import identity, normalize
 from app.modules.product_board.storage import ProductBoardStore
 from tests.test_product_board_storage import candidate
@@ -96,6 +96,22 @@ def test_risks_only_read_period_and_baseline_without_changing_full_scope_result(
     ), "风险只读取身份、日期、访客、订单和交易额，其他度量不参与规则"
 
 
+@pytest.fixture
+def scoped_row_counts(monkeypatch):
+    """服务端游标的 rowcount=-1；直接计还原出的事实数以验证候选不放大。"""
+    calls = []
+    original = Repository.overview_rows
+
+    def observed(repo, start, end, *, listing_ids=None):
+        rows = original(repo, start, end, listing_ids=listing_ids)
+        if listing_ids is not None:
+            calls.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(Repository, "overview_rows", observed)
+    return calls
+
+
 @pytest.mark.parametrize(
     "keyword,products,count,expected_fact_rows",
     [
@@ -106,7 +122,7 @@ def test_risks_only_read_period_and_baseline_without_changing_full_scope_result(
     ],
 )
 def test_filtered_overview_reads_measures_only_for_possible_matches(
-    sales_pg, tmp_path, keyword, products, count, expected_fact_rows
+    sales_pg, tmp_path, keyword, products, count, expected_fact_rows, scoped_row_counts
 ):
     end, sources = candidate()
     raw = [
@@ -136,14 +152,20 @@ def test_filtered_overview_reads_measures_only_for_possible_matches(
     assert expected["product_count"] == count
     if keyword == "糖豆":
         assert expected["windows"][2]["metrics"]["revenue"]["previous"] is not None
-    rows_read = []
+    fact_queries = []
 
     def record_sql(conn, cursor, statement, parameters, context, executemany):
         if (
             "FROM public.read_product_daily_facts" in statement
             and "visitors,favorites" in statement
         ):
-            rows_read.append(cursor.rowcount)
+            fact_queries.append(
+                (
+                    statement,
+                    getattr(cursor, "name", None),
+                    context.execution_options.get("yield_per"),
+                )
+            )
 
     event.listen(sales_pg, "after_cursor_execute", record_sql)
     try:
@@ -164,10 +186,15 @@ def test_filtered_overview_reads_measures_only_for_possible_matches(
         assert response.json()["data"] == expected
     finally:
         event.remove(sales_pg, "after_cursor_execute", record_sql)
-    assert rows_read and sum(rows_read) <= expected_fact_rows
+    assert scoped_row_counts and sum(scoped_row_counts) <= expected_fact_rows
+    assert fact_queries and all(
+        name and batch == 32 and "listing_id=ANY" in sql for sql, name, batch in fact_queries
+    )
 
 
-def test_repeated_dimension_query_unions_values_and_narrows_facts(sales_pg, tmp_path):
+def test_repeated_dimension_query_unions_values_and_narrows_facts(
+    sales_pg, tmp_path, scoped_row_counts
+):
     end, sources = candidate()
     sources["product_daily"] = normalize(
         "product_daily",
@@ -199,7 +226,13 @@ def test_repeated_dimension_query_unions_values_and_narrows_facts(sales_pg, tmp_
             "FROM public.read_product_daily_facts" in statement
             and "visitors,favorites" in statement
         ):
-            reads.append(cursor.rowcount)
+            reads.append(
+                (
+                    statement,
+                    getattr(cursor, "name", None),
+                    context.execution_options.get("yield_per"),
+                )
+            )
 
     event.listen(sales_pg, "after_cursor_execute", record_sql)
     try:
@@ -220,7 +253,10 @@ def test_repeated_dimension_query_unions_values_and_narrows_facts(sales_pg, tmp_
         assert response.json()["data"]["product_count"] == "2"
     finally:
         event.remove(sales_pg, "after_cursor_execute", record_sql)
-    assert reads and sum(reads) == 120
+    assert sum(scoped_row_counts) == 120
+    assert reads and all(
+        name and batch == 32 and "listing_id=ANY" in sql for sql, name, batch in reads
+    )
     with snapshot(sales_pg) as repo:
         expected = wire(
             query.overview(repo, query.BoardQuery(start, end, shop=("663599807", "799193231")))
@@ -385,3 +421,16 @@ def test_overview_transport_deduplicates_identity_without_changing_rows(sales_pg
             f"SELECT count(*) FROM ({statement}) AS packed", parameters
         ).scalar_one()
         assert group_count == 6 < len(actual), "总览只运输三件商品各自的两个名称组"
+
+        # 给定候选时仍按相同顺序还原每条事实；NULL 保留在谓词中，空迭代器不触发 SQL。
+        choices = [None, expected[0]["listing_id"]]
+        selected = repo.rows(start, end, listing_ids=choices, include_identity=False)
+        reads.clear()
+        event.listen(sales_pg, "after_cursor_execute", capture)
+        try:
+            assert repo.overview_rows(start, end, listing_ids=iter(choices)) == selected
+            assert repo.overview_rows(start, end, listing_ids=iter(())) == []
+        finally:
+            event.remove(sales_pg, "after_cursor_execute", capture)
+        assert len(reads) == 1 and reads[0][1]["null_id"] is True
+        assert reads[0][1]["ids"] == choices[1:]

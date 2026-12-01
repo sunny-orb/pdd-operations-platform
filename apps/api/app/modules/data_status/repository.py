@@ -264,6 +264,7 @@ def _read_status_snapshot(engine, *, interval_seconds, enabled, source_schedule,
                 RECONCILIATION_SOURCES,
                 due_sources,
                 first_reconciliation,
+                late_day_check_at,
                 next_check,
                 next_reconciliation,
                 source_retry_at,
@@ -329,7 +330,7 @@ def _read_status_snapshot(engine, *, interval_seconds, enabled, source_schedule,
                 p = checkpoints.get(source.id, {})
                 datasets = [dataset(code, p, source_id=source.id) for code in source.datasets]
                 fixed_times = source_times(source.id, *schedule_args) if scheduled else ()
-                retry_at = source_retry_at(p)
+                retry_at = source_retry_at(p, now=now)
                 sync_status = p.get("sync_status")
                 if fixed_times and sync_status:
                     # 该来源已有独立普通接收结果，优先于首轮对账前的旧任务证据。
@@ -437,6 +438,11 @@ def _read_status_snapshot(engine, *, interval_seconds, enabled, source_schedule,
                             web_updated_at=p.get("web_updated_at"),
                             web_checked_at=p.get("web_checked_at"),
                             next_check_at=retry_at
+                            or (
+                                late_day_check_at(source.id, p, now, schedule_args[0])
+                                if fixed_times
+                                else None
+                            )
                             or (
                                 next_check(source.id, now, *schedule_args)
                                 if fixed_times

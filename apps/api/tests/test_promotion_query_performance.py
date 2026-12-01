@@ -37,6 +37,49 @@ def promotion_row(day, product="900", *, name="窗口商品", spend="1"):
     )
 
 
+def test_shop_only_reads_window_identities_and_keeps_coverage_and_previous_members(
+    sales_pg, tmp_path
+):
+    day = date(2026, 10, 21)
+    publish_products(
+        sales_pg,
+        tmp_path,
+        [
+            promotion_row(day, spend="5.10"),
+            promotion_row(day - timedelta(days=1), "901", spend="3.25"),
+            promotion_row(day - timedelta(days=7), "902"),
+            dict(promotion_row(day, spend="99.90"), id="other-store", shop_id="799193231"),
+        ],
+    )
+    identity_reads, profile_reads = [], []
+
+    def trace(conn, cursor, sql, params, context, many):
+        if "public.profile_listing_links" in sql:
+            profile_reads.append(sql)
+        if "FROM public.read_product_promotion_records" in sql and cursor.description:
+            columns = {column.name for column in cursor.description}
+            if "listing_id" in columns and "spend" not in columns:
+                identity_reads.append((columns, params.get("shop")))
+
+    event.listen(sales_pg, "after_cursor_execute", trace)
+    try:
+        with snapshot(sales_pg, "product") as repo:
+            selected = query.PromotionQuery(day, day, mode="product", shop="663599807")
+            overview = query.overview(repo, selected)
+            daily = query.days(repo, selected)
+    finally:
+        event.remove(sales_pg, "after_cursor_execute", trace)
+    assert overview["metrics"]["spend"]["value"] == Decimal("5.10")
+    assert overview["metrics"]["spend"]["previous"] == Decimal("3.25")
+    assert overview["coverage"]["missing_count"] == 2
+    assert daily["items"][0]["spend"] == Decimal("5.10")
+    assert not profile_reads
+    assert identity_reads
+    assert all(
+        columns == {"listing_id"} and shop == selected.shop for columns, shop in identity_reads
+    )
+
+
 def test_overview_reuses_full_scope_labels_and_only_reads_comparison_windows(
     sales_pg, tmp_path, monkeypatch
 ):

@@ -135,6 +135,20 @@ class CheckpointStore:
     def write_reconciliation(self, c, code, **values):
         self.upsert(c, self.reconciliations, code, **values)
 
+    def write_pending_daily_receipt(self, c, code, day):
+        """在接收结算事务内记住实查业务日，跨周对账和跨零点都保留。"""
+        snapshot = self.table.c.platform_snapshot
+        value = (
+            snapshot.op("||")(sa.cast({"pending_daily_receipt": day.isoformat()}, snapshot.type))
+            if day
+            else snapshot.op("-")("pending_daily_receipt")
+        )
+        c.execute(
+            self.table.update()
+            .where(self.table.c.source_id == code)
+            .values(platform_snapshot=value)
+        )
+
     @staticmethod
     def upsert(c, table, code, **values):
         """调用方持会话锁及短事务；需要时与同源接受状态原子结算。"""

@@ -54,7 +54,7 @@ function readScope(search: URLSearchParams, filters: FiltersResponse) {
   return { scope: { month, from, to, shop: shop?.shop_id ?? "" }, error: null };
 }
 
-const resultCache = new Map<string, SalesResult>();
+const resultCache = new Map<string, SalesResult & Pick<Scope, "from" | "to">>();
 const MAX_CACHE = 8;
 export function _resetCacheForTesting() {
   resultCache.clear();
@@ -108,12 +108,16 @@ export function useSalesData() {
           setError(null);
           return;
         }
-        const next = await withRequestRetry(
-          () => getSalesResult(scope, filters.meta.data_version, signal),
-          signal,
+        // 店铺明细恒为同期间六店；切店只需重取经营卡，换版或换日期重新取表。
+        const sameRange = [...resultCache.values()].find(
+          (entry) =>
+            entry.meta.data_version === filters.meta.data_version &&
+            entry.from === scope.from &&
+            entry.to === scope.to,
         );
+        const next = await getSalesResult(scope, filters.meta.data_version, signal, sameRange);
         if (signal.aborted) return;
-        const entry = { ...next, key };
+        const entry = { ...next, key, from: scope.from, to: scope.to };
         if (resultCache.size >= MAX_CACHE) resultCache.delete(resultCache.keys().next().value!);
         resultCache.set(key, entry);
         setResult(entry);

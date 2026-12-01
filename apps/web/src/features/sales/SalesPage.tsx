@@ -9,6 +9,7 @@ import {
 } from "@ant-design/icons";
 import { AssistantPageContext } from "../../shared/assistant/AssistantContext";
 import { DashboardLayout } from "../../shared/layouts/DashboardLayout";
+import { useDashboardEntryAnchor } from "../../shared/components/useDashboardEntryAnchor";
 import { useSalesData } from "./api/queries";
 import { TARGET_SOURCE } from "./sourceLinks";
 import { SalesTargets } from "./components/SalesTargets";
@@ -47,6 +48,7 @@ export function SalesPage() {
         : `${scope.from} 至 ${scope.to}`
       : "等待本地数据范围";
   const data = result?.performance;
+  useDashboardEntryAnchor("performance", !!data, !!error || !!scopeError);
   const shops = result?.shops ?? [];
   const selectShop = (id: string) => changeScope({ shop: scope.shop === id ? "" : id });
   const dateChange = (value: string, which: "from" | "to") => {

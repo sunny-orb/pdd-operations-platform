@@ -87,8 +87,6 @@ export function usePromotion() {
     [],
     mode === "product",
   );
-  // 首屏/新日期优先返回完整目录；目录失败仍让指标独立查询，不冒充无经营数据。
-  const businessReady = (mode !== "product" || !optionsResult.isPending) && !isScopePending;
   const overviewResult = useResource(
     "overview",
     overview,
@@ -98,9 +96,13 @@ export function usePromotion() {
     invalid,
     [],
     false,
-    businessReady,
+    !isScopePending,
     mode === "product" ? { detail: "display" } : {},
   );
+  // 总览、目录先并行；其中一个返回即可读明细和诊断，慢目录不阻塞经营结果。
+  const businessReady =
+    !isScopePending &&
+    (mode !== "product" || !optionsResult.isPending || !overviewResult.isPending);
   const daysResult = useResource(
     "days",
     days,

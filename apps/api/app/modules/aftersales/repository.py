@@ -221,6 +221,17 @@ class Repository:
             and source["window_end"] == report["period_end"]
         )
 
+    def _row_cache_key(self, role, source):
+        return (self.token, source["id"], role, source["window_start"], source["window_end"])
+
+    def report_row_keys(self):
+        """当前报告实际可用且窗口相符的冻结角色，用于协调网页对同一组输入的读取。"""
+        return frozenset(
+            self._row_cache_key(role, source)
+            for role, source in self.inputs().items()
+            if self.source_available(role)
+        )
+
     def rows(self, role, report=None):
         """固定窗读取；RPA保留期间原行，JST压缩等价组，计数/NULL/精度不变。"""
         report = report or self.report
@@ -239,7 +250,7 @@ class Repository:
         if start != report["period_start"] or end != report["period_end"]:
             self._rows[key] = None
             return None
-        cache_key = (self.token, source["id"], role, start, end)
+        cache_key = self._row_cache_key(role, source)
         if self.rows_cache is not None:
             cached = self.rows_cache.get(cache_key)
             if cached is not None:
@@ -379,7 +390,7 @@ class Repository:
             return self._summaries[key]
         src = self.inputs(report)[role]
         if self.rows_cache is not None and not include_categories:
-            cache_key = (self.token, src["id"], role, src["window_start"], src["window_end"])
+            cache_key = self._row_cache_key(role, src)
             summary = self.rows_cache.get_summary(cache_key)
             if summary is not None:
                 self._summaries[key] = summary

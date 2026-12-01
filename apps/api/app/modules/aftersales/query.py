@@ -136,7 +136,8 @@ def report_totals(repo, report):
     )
 
 
-def overview(repo, q):
+def prefetch_overview_inputs(repo, q):
+    """一次核验本报告、实际可比上期及趋势用到的冻结输入，返回原上期引用。"""
     report = repo.report
     previous = repo.by_id.get(report["previous_report_id"]) if report else None
     repo.prefetch_inputs(
@@ -146,6 +147,12 @@ def overview(repo, q):
             *history_reports(repo, q)[:8],
         ]
     )
+    return previous
+
+
+def overview(repo, q):
+    report = repo.report
+    previous = prefetch_overview_inputs(repo, q)
     blocks = roles(repo, q)
     parameters = repo.classification_parameters()
     values = summarize(*blocks, parameters=parameters)

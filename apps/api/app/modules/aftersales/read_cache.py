@@ -3,9 +3,10 @@
 import json
 import zlib
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
-from threading import Lock
+from threading import Event, Lock
 
 from app.core.overview_cache import DefaultOverviewCache
 
@@ -34,6 +35,24 @@ class ReportRowsCache:
         self._entries = OrderedDict()
         self._bytes = 0
         self._lock = Lock()
+        self._loading = {}
+
+    @contextmanager
+    def loading_report(self, keys):
+        """仅首批相同冻结输入协调读取。已在缓存的报告仍允许并行计算各自视图。"""
+        with self._lock:
+            waiting = self._loading.get(keys)
+            owner = waiting is None and not keys.issubset(self._entries)
+            if owner:
+                self._loading[keys] = pending = Event()
+        try:
+            yield waiting
+        finally:
+            if owner:
+                with self._lock:
+                    if self._loading.get(keys) is pending:
+                        del self._loading[keys]
+                        pending.set()
 
     def _entry(self, key):
         with self._lock:
@@ -95,6 +114,11 @@ class ReportRowsCache:
             while self._bytes > self.max_bytes or len(self._entries) > self.max_entries:
                 _, removed = self._entries.popitem(last=False)
                 self._bytes -= len(removed)
+            # 当前源已齐即可唤醒，互不相关的视图计算和元信息无需排队。
+            for keys, pending in list(self._loading.items()):
+                if key in keys and keys.issubset(self._entries):
+                    del self._loading[keys]
+                    pending.set()
 
 
 def decode_summary(data):

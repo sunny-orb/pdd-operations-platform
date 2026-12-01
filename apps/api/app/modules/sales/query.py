@@ -8,7 +8,7 @@ from app.modules.record_coverage import missing_shop_days
 
 from . import source_policy
 from .contracts import SalesError
-from .repository import read_snapshot
+from .repository import read_snapshot, shop_daily_rows
 from .source_policy import METRICS, SHOPS
 
 PENDING = dict(
@@ -54,7 +54,7 @@ def ratio(a, b):
     )
 
 
-def selected_shops(query):
+def selected_shops(query, *, all_shops=False):
     """按经营日历校验范围，返回同一批经营店铺身份。"""
     if (
         not source_policy.APPROVED_START
@@ -66,7 +66,7 @@ def selected_shops(query):
     identities = [shop[0] for shop in SHOPS.values()]
     if query.shop_id and query.shop_id not in identities:
         raise SalesError("INVALID_SHOP", 422)
-    return [query.shop_id] if query.shop_id else identities
+    return [query.shop_id] if query.shop_id and not all_shops else identities
 
 
 PERFORMANCE_INPUTS = {
@@ -125,13 +125,13 @@ def aggregate(rows, start, end, shop_ids):
 
 
 def meta(snapshot):
-    rows, success, attempt = snapshot["rows"], snapshot["success"], snapshot["attempt"]
-    dates = [r["business_date"] for r in rows if r["business_date"]]
+    success, attempt = snapshot["success"], snapshot["attempt"]
+    first, last = snapshot["observed"]
     return dict(
         data_version=snapshot["token"],
         input_versions=snapshot["versions"],
-        observed_from=str(min(dates)) if dates else None,
-        observed_through=str(max(dates)) if dates else None,
+        observed_from=str(first) if first else None,
+        observed_through=str(last) if last else None,
         completeness_state="unknown",
         complete_through=None,
         source_updated_text=success["source_updated_text"] if success else None,
@@ -175,11 +175,9 @@ class SalesService:
             latest_day = None
             if observed_date is not None and start <= observed_date <= end:
                 identities = {shop[0] for shop in SHOPS.values()}
-                rows = [
-                    row
-                    for row in snapshot["rows"]
-                    if row["business_date"] == observed_date and row["shop_id"] in identities
-                ]
+                rows = shop_daily_rows(
+                    snapshot, observed_date, observed_date, identities, revenue_only=True
+                )
                 latest_day = dict(
                     date=observed_through,
                     shop_revenue=number(total(rows, "shop_revenue"), money=True),
@@ -222,12 +220,9 @@ class SalesService:
 
     def read(self, query, *, scope):
         with read_snapshot(self.engine, query.data_version) as snapshot:
-            selected = selected_shops(query)
-            rows = [
-                r
-                for r in snapshot["rows"]
-                if query.date_from <= r["business_date"] <= query.date_to
-            ]
+            # 明细和排名按六店计算；助手也在取到六店分母后才筛选单店。
+            selected = selected_shops(query, all_shops=scope == "shops")
+            rows = shop_daily_rows(snapshot, query.date_from, query.date_to, selected)
             if scope == "performance":
                 data = aggregate(
                     [r for r in rows if r["shop_id"] in selected],
@@ -265,13 +260,14 @@ class SalesService:
                     all_shops_revenue=number(denominator, money=True),
                     missing_shop_days=sum(len(item["coverage"]["missing_dates"]) for item in items),
                 )
-            from .detail_queries import enrich_metrics
+            from .detail_queries import enrich_metrics, metric_inputs
 
+            inputs = metric_inputs(snapshot, query, selected)
             if scope == "performance":
-                enrich_metrics(snapshot, query, data, selected)
+                enrich_metrics(snapshot, query, data, selected, rows, inputs)
             else:
                 for item in data["items"]:
-                    enrich_metrics(snapshot, query, item, [item["shop_id"]])
+                    enrich_metrics(snapshot, query, item, [item["shop_id"]], rows, inputs)
             return dict(data=data, meta=meta(snapshot))
 
     def performance(self, query):

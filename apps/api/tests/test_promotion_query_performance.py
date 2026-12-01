@@ -45,6 +45,18 @@ def test_overview_reuses_full_scope_labels_and_only_reads_comparison_windows(
     publish_products(
         sales_pg, tmp_path, [*current, *prior, promotion_row(date(2026, 10, 1), "901")]
     )
+    returned_facts = []
+    from app.modules.promotion.repository import Repository
+
+    original_rows = Repository.rows_for_windows
+
+    def count_returned(repo, *args, **kwargs):
+        rows = original_rows(repo, *args, **kwargs)
+        if kwargs.get("metrics_only"):
+            returned_facts.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(Repository, "rows_for_windows", count_returned)
     label_calls = []
     original_labels = query.labels
 
@@ -86,7 +98,9 @@ def test_overview_reuses_full_scope_labels_and_only_reads_comparison_windows(
     assert all("SELECT *" not in sql and "source_payload" not in sql for sql, _ in fact_queries)
     metric_queries = [(sql, count) for sql, count in fact_queries if "spend" in sql]
     assert metric_queries and all("BETWEEN" in sql for sql, _ in metric_queries)
-    assert sum(count for _, count in metric_queries) == 24
+    assert len(metric_queries) == 2
+    assert all("array_agg" in sql and "listing_id=ANY" in sql for sql, _ in metric_queries)
+    assert sum(returned_facts) == 24
 
 
 def test_coverage_keeps_out_of_window_members_and_current_name_filter(sales_pg, tmp_path):
@@ -159,7 +173,7 @@ def test_days_reads_only_selected_window_and_identity(sales_pg, tmp_path):
         event.remove(sales_pg, "after_cursor_execute", record_sql)
     assert len(statements) == 1
     statement, count = statements[0]
-    assert count == 2
+    assert count == 1 and "GROUP BY period_start" in statement
     assert "BETWEEN" in statement and "listing_id=ANY" in statement
     assert "SELECT *" not in statement and "source_payload" not in statement
 

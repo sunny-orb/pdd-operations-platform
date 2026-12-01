@@ -1,5 +1,8 @@
 """M2双模式GET协议；严格过滤、版本409及本地只读快照。"""
 
+import json
+import zlib
+from dataclasses import replace
 from datetime import date
 from typing import Annotated, Literal
 
@@ -18,11 +21,18 @@ from app.api.promotion_schemas import (
     OverviewData,
     SelectedOptionsData,
 )
-from app.core.overview_cache import DefaultOverviewCache
-from app.modules.product_board.repository import wire
-from app.modules.promotion.diagnosis import diagnosis, diagnosis_objects, last_completed_day
+from app.core.overview_cache import CacheWaitTimeout, DefaultOverviewCache
+from app.modules.product_board.repository import BoardError, wire
+from app.modules.promotion.diagnosis import (
+    diagnosis,
+    diagnosis_projection,
+    last_completed_day,
+    object_page,
+)
 from app.modules.promotion.query import PromotionQuery, days, options, overview, selected_options
 from app.modules.promotion.repository import snapshot
+
+PAGE_READ_WAIT_SECONDS = 5  # 浏览器单次十秒，保留获准后的读取、计算及回包时间。
 
 router = APIRouter(
     prefix="/api/v1/promotion",
@@ -81,7 +91,16 @@ def daily_product_query(repo):
     return PromotionQuery(repo.end, repo.end, mode="product") if repo.end is not None else None
 
 
-def cached_product_overview(engine, cache, q: PromotionQuery, version: str, detail):
+def cached_data(cache: DefaultOverviewCache, key, compute, deadline):
+    try:
+        return cache.get_or_compute(key, compute, deadline=deadline)
+    except CacheWaitTimeout as exc:
+        raise BoardError("QUERY_TIMEOUT", 504) from exc
+
+
+def cached_product_overview(
+    engine, cache, q: PromotionQuery, version: str, detail, *, deadline=None
+):
     def compute():
         with snapshot(engine, "product", version) as repo:
             data = overview(repo, q)
@@ -90,10 +109,10 @@ def cached_product_overview(engine, cache, q: PromotionQuery, version: str, deta
             data = OverviewData.model_validate(wire(data))
             return data.model_dump_json().encode()
 
-    return cache.get_or_compute((version, q, detail), compute)
+    return cached_data(cache, (version, q, detail), compute, deadline)
 
 
-def cached_product_alerts(engine, cache: DefaultOverviewCache, q, version, evaluation_end):
+def cached_product_alerts(engine, cache, q, version, evaluation_end, *, deadline=None):
     """同一快照和规则日期复用完整告警；跨上海零点时仍按键中的窗口计算。"""
 
     def compute():
@@ -101,7 +120,7 @@ def cached_product_alerts(engine, cache: DefaultOverviewCache, q, version, evalu
             result = diagnosis(repo, q, detail="alerts", evaluation_end=evaluation_end)
             return DiagnosisData.model_validate(wire(result)).model_dump_json().encode()
 
-    return cache.get_or_compute((version, q, "alerts", evaluation_end), compute)
+    return cached_data(cache, (version, q, "alerts", evaluation_end), compute, deadline)
 
 
 def prewarm_promotion(engine, state, preparation):
@@ -195,7 +214,9 @@ def get_options(
         )
 
 
-@router.get("/overview", response_model=Envelope[OverviewData])
+@router.get(
+    "/overview", response_model=Envelope[OverviewData], responses={504: {"model": ErrorEnvelope}}
+)
 def get_overview(
     request: Request,
     q: Annotated[PromotionQuery, Depends(query)],
@@ -203,19 +224,29 @@ def get_overview(
     detail: Literal["full", "display"] = "full",
 ):
     state = request.app.state
+    cached_detail = detail
     with snapshot(state.engine, q.mode, data_version) as repo:
         cache = None
         if q.mode == "product":
             state.homepage_preparations["promotion"].observe(repo.token)
             if detail == "display" and q == default_product_display_query(repo):
                 cache = state.promotion_product_display_cache
-            elif detail == "full" and q == daily_product_query(repo):
+            elif q == daily_product_query(repo):
+                cached_detail = "full"
                 cache = state.promotion_homepage_cache
         if cache is None:
             data = overview(repo, q)
             return response(request, display_overview(data) if detail == "display" else data, repo)
-    payload = cached_product_overview(state.engine, cache, q, data_version, detail)
-    return cached_response(request, data_version, payload)
+    deadline = (
+        request.state.started_at + PAGE_READ_WAIT_SECONDS if cached_detail != detail else None
+    )
+    payload = cached_product_overview(
+        state.engine, cache, q, data_version, cached_detail, deadline=deadline
+    )
+    result = cached_response(request, data_version, payload)
+    if cached_detail != detail:
+        result["data"] = display_overview(result["data"])
+    return result
 
 
 @router.get("/options/selected", response_model=Envelope[SelectedOptionsData])
@@ -239,13 +270,57 @@ def get_days(
         return response(request, days(repo, q), repo)
 
 
-@router.get("/diagnosis", response_model=Envelope[DiagnosisData])
+def diagnosis_for_page(request, q, version, *, group=None, search=""):
+    """每个HTTP查询先验证原范围和版本；计算与同键等待都在验证连接释放之后。"""
+    state = request.app.state
+    with snapshot(state.engine, q.mode, version) as repo:
+        if q.mode == "store":
+            data = diagnosis(repo, q, detail="summary")
+            return response(request, object_page(data[group], q, search) if group else data, repo)
+        q.validate(repo)
+        cutoff = min(q.end, last_completed_day())
+        daily = daily_product_query(repo)
+        use_alerts = (
+            q.end == repo.end
+            and not any(q.product_filter_key)
+            and group in (None, "flagged_products")
+        )
+    deadline = request.state.started_at + PAGE_READ_WAIT_SECONDS
+    if use_alerts:
+        payload = cached_product_alerts(
+            state.engine, state.promotion_homepage_cache, daily, version, cutoff, deadline=deadline
+        )
+        data = json.loads(payload)
+    else:
+        # SOP只依赖实际截止日和筛选；所选起日、经营表页码及清单搜索不改变14日评估。
+        def compute():
+            with snapshot(state.engine, "product", version) as fixed:
+                full = diagnosis(
+                    fixed, replace(q, start=q.end, page=1, size=25), evaluation_end=cutoff
+                )
+            return zlib.compress(
+                json.dumps(full, default=wire, ensure_ascii=False, separators=(",", ":")).encode(),
+                1,
+            )
+
+        key = version, cutoff, q.product_filter_key
+        packed = cached_data(state.promotion_diagnosis_cache, key, compute, deadline)
+        data = json.loads(zlib.decompress(packed))
+    result = object_page(data[group], q, search) if group else diagnosis_projection(data, "summary")
+    return response(request, result, repo)
+
+
+@router.get(
+    "/diagnosis", response_model=Envelope[DiagnosisData], responses={504: {"model": ErrorEnvelope}}
+)
 def get_diagnosis(
     request: Request,
     q: Annotated[PromotionQuery, Depends(query)],
     data_version: str = Query(min_length=1, max_length=100),
     detail: Literal["full", "summary", "alerts"] = "full",
 ):
+    if detail == "summary":
+        return diagnosis_for_page(request, q, data_version)
     state = request.app.state
     with snapshot(state.engine, q.mode, data_version) as repo:
         if q.mode != "product" or detail != "alerts" or q != daily_product_query(repo):
@@ -258,7 +333,11 @@ def get_diagnosis(
     return cached_response(request, data_version, payload)
 
 
-@router.get("/diagnosis/objects", response_model=Envelope[DiagnosisObjectsData])
+@router.get(
+    "/diagnosis/objects",
+    response_model=Envelope[DiagnosisObjectsData],
+    responses={504: {"model": ErrorEnvelope}},
+)
 def get_diagnosis_objects(
     request: Request,
     q: Annotated[PromotionQuery, Depends(query)],
@@ -268,5 +347,4 @@ def get_diagnosis_objects(
     ] = "products",
     search: str = Query("", max_length=200),
 ):
-    with snapshot(request.app.state.engine, q.mode, data_version) as repo:
-        return response(request, diagnosis_objects(repo, q, group, search), repo)
+    return diagnosis_for_page(request, q, data_version, group=group, search=search)

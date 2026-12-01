@@ -258,9 +258,7 @@ def diagnosis(repo, q, *, detail="full", evaluation_end=None):
             coverage=dict(completeness="unknown", complete_through=None),
             status_reason="店铺模式不使用商品SOP",
         )
-    rows = repo.rows_for_windows(
-        [(previous_start, end)], metrics_only=not any(q.product_filter_key)
-    )
+    rows = repo.rows_for_windows([(previous_start, end)], metrics_only=True)
     info = labels(repo, rows)
     selected = {lid: item for lid, item in info.items() if matches(item, q)}
     rows = [r for r in rows if r.get("listing_id") in selected]
@@ -348,15 +346,14 @@ def diagnosis(repo, q, *, detail="full", evaluation_end=None):
         if current and all(p["evaluation_state"] == "rated" for p in products)
         else "insufficient_evidence"
     )
-    return dict(
+    data = dict(
         **common,
         overall=overall,
-        products=products if detail == "full" else [],
-        # 摘要只保留首条；中心alerts模式保留完整异常原结果，不另设筛选/分级。
-        flagged_products=flagged if detail in ("full", "alerts") else flagged[:1],
-        focused_products=focused if detail == "full" else [],
-        shops=shops if detail == "full" else [],
-        categories=categories if detail == "full" else [],
+        products=products,
+        flagged_products=flagged,
+        focused_products=focused,
+        shops=shops,
+        categories=categories,
         coverage=cov,
         counts=dict(
             products=len(products),
@@ -379,12 +376,30 @@ def diagnosis(repo, q, *, detail="full", evaluation_end=None):
             current_records=len(current),
         ),
     )
+    return diagnosis_projection(data, detail)
+
+
+def diagnosis_projection(data, detail):
+    """摘要保留第一条异常，首页告警保留完整异常顺序，分组共用同一份评估。"""
+    if detail == "full":
+        return data
+    return dict(
+        data,
+        products=[],
+        focused_products=[],
+        shops=[],
+        categories=[],
+        flagged_products=data["flagged_products"]
+        if detail == "alerts"
+        else data["flagged_products"][:1],
+    )
 
 
 def display_value(value, kind):
     """与推广前端一致的显示舍入，仅供清单检索，不改变原指标值。"""
     if value is None:
         return "—"
+    value = Decimal(value)
     with localcontext() as ctx:
         ctx.prec = max(50, len(value.as_tuple().digits) + abs(value.as_tuple().exponent) + 10)
         digits = 0 if kind == "number" else 2
@@ -412,7 +427,7 @@ def clue_text(clue):
     if change is None:
         delta = "不可比"
     else:
-        raw = format(change, "f")
+        raw = format(Decimal(change), "f")
         delta = ("" if raw.startswith("-") or raw == "0" else "+") + display_value(
             change, "percent"
         )
@@ -441,7 +456,7 @@ def object_matches(item, search):
             values.extend(
                 (
                     metric["label"],
-                    str(metric["value"] or ""),
+                    str(Decimal(metric["value"]) or "") if metric["value"] is not None else "",
                     display_value(metric["value"], metric["type"]),
                 )
             )
@@ -453,10 +468,8 @@ def object_matches(item, search):
     return needle in " ".join(values).casefold()
 
 
-def diagnosis_objects(repo, q, group, search=""):
-    """固定同一版本与经营范围，先搜索完整分组再分页，保留诊断原排序和全部证据。"""
-    data = diagnosis(repo, q)
-    rows = data[group]
+def object_page(rows, q, search=""):
+    """先搜索完整分组再分页，保留诊断原排序和全部证据。"""
     selected = [item for item in rows if object_matches(item, search)]
     total = len(selected)
     return dict(

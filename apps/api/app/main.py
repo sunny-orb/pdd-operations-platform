@@ -26,7 +26,7 @@ from app.api.assistant import router as assistant_router
 from app.api.data_status import router as data_status_router
 from app.api.product_board import prewarm_products
 from app.api.product_board import router as products_router
-from app.api.promotion import prewarm_promotion
+from app.api.promotion import PAGE_READ_WAIT_SECONDS, prewarm_promotion
 from app.api.promotion import router as promotion_router
 from app.api.published_versions import router as published_versions_router
 from app.api.sales import router as sales_router
@@ -184,6 +184,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     state.promotion_product_display_cache = DefaultOverviewCache(compute_slot=homepage_slot)
     state.promotion_homepage_cache = DefaultOverviewCache(max_entries=2, compute_slot=homepage_slot)
+    # 实测493个商品的完整SOP约956KB压缩结果；筛选/清单独立于首页准备名额。
+    state.promotion_diagnosis_cache = DefaultOverviewCache(
+        max_entries=3,
+        max_bytes=2 * 1024 * 1024,
+        max_total_bytes=3 * 1024 * 1024,
+        compute_slot=Lock(),
+        wait_seconds=PAGE_READ_WAIT_SECONDS,
+    )
     state.aftersales_overview_cache = AftersalesCache(compute_slot=homepage_slot)
     application.add_middleware(
         CORSMiddleware,

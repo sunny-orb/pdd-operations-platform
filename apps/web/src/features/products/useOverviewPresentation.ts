@@ -1,62 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useLocation, useNavigationType } from "react-router-dom";
 import type { Board } from "./contracts";
 import type { Scope } from "./scope";
 
 type Snapshot = { data: Board; scope: Scope; version: string; key: string };
-
-/** 商品卡或直接链接进入时，定位本次风险结果；返回历史位置及用户主动浏览优先。 */
-export function useRiskEntryAnchor(ready: boolean, failed: boolean) {
-  const { hash, key } = useLocation();
-  const navigation = useNavigationType();
-  const entering = useRef(hash === "#risk" && (navigation !== "POP" || key === "default"));
-  const session = useRef<AbortController | null>(null);
-  const aligned = useRef(false);
-  useLayoutEffect(() => {
-    if (!entering.current) return;
-    const controller = new AbortController();
-    session.current = controller;
-    const cancel = () => controller.abort();
-    for (const interaction of ["wheel", "touchmove", "pointerdown", "keydown", "resize"]) {
-      window.addEventListener(interaction, cancel, { passive: true, signal: controller.signal });
-    }
-    return cancel;
-  }, []);
-  useLayoutEffect(() => {
-    const controller = session.current;
-    if (!controller || controller.signal.aborted) return;
-    if (hash !== "#risk" || failed) {
-      controller.abort();
-      return;
-    }
-    const risk = document.getElementById("risk");
-    if (!ready || !risk) return;
-    const align = () => risk.scrollIntoView?.({ block: "start", behavior: "instant" });
-    if (!aligned.current) {
-      aligned.current = true;
-      align();
-    }
-    // 评分卡在清单上方异步撑高。仅在标题退出视口时校正，首次主动交互就结束跟随。
-    const scores = document.getElementById("product-scores");
-    if (!scores) return;
-    const observer = new ResizeObserver(() => {
-      const title = document.getElementById("risk-title")?.getBoundingClientRect();
-      if (
-        !controller.signal.aborted &&
-        title &&
-        (title.top < 0 || title.bottom > window.innerHeight)
-      )
-        align();
-    });
-    const stop = () => observer.disconnect();
-    observer.observe(scores);
-    controller.signal.addEventListener("abort", stop, { once: true });
-    return () => {
-      stop();
-      controller.signal.removeEventListener("abort", stop);
-    };
-  }, [hash, ready, failed]);
-}
 
 /** 总览新结果到达前保留同版本的上次完整展示；数值和它的筛选说明始终一起切换。
  * 更新期间保留原范围说明并标记aria-busy；失败提供反馈，不把旧结果解释为新筛选已完成。

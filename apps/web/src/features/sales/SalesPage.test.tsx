@@ -357,25 +357,24 @@ it("贡献区的小额不显示成零，真实零、缺记录与空金额分别�
       coverage: { ...testMetrics.coverage, observed_days: 0 },
     },
   ];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn().mockImplementation((path: string) =>
-      Promise.resolve({
-        ok: true,
-        json: async () =>
-          path.includes("/shops?")
-            ? { meta: testMeta, data: { items, missing_shop_days: 1 } }
-            : syntheticResponse(path),
-      }),
-    ),
-  );
-  render(
-    <MemoryRouter>
-      <SalesPage />
-    </MemoryRouter>,
-  );
+  const request = vi.fn(async (path: string) => ({
+    ok: true,
+    json: async () =>
+      path.includes("/shops?")
+        ? { meta: testMeta, data: { items, missing_shop_days: 1 } }
+        : syntheticResponse(path),
+  }));
+  vi.stubGlobal("fetch", request);
+  await act(async () => {
+    render(
+      <MemoryRouter>
+        <SalesPage />
+      </MemoryRouter>,
+    );
+  });
+  expect(request.mock.calls.filter(([path]) => path.includes("/shops?"))).toHaveLength(1);
   const contribution = within(document.getElementById("shops")!);
-  await waitFor(() => expect(contribution.getByText("¥30.50")).toBeTruthy());
+  expect(contribution.getByText("¥30.50")).toBeTruthy();
   expect(contribution.getByText("¥0.00万")).toBeTruthy();
   expect(contribution.getByText("暂无销售记录")).toBeTruthy();
   expect(contribution.getByText("销售金额为空")).toBeTruthy();
@@ -415,9 +414,11 @@ it("更新失败时用运营文案说明正在展示上次数据", async () => {
 
 it("切换店铺后忽略已取消请求的晚到响应", async () => {
   let release = () => {};
+  const detailReads: string[] = [];
   vi.stubGlobal(
     "fetch",
     vi.fn().mockImplementation((path: string) => {
+      if (path.startsWith("/api/v1/sales/shops?")) detailReads.push(path);
       if (path.includes("shop_id=spihw"))
         return new Promise((resolve) => {
           release = () => resolve({ ok: true, json: async () => syntheticResponse(path) });
@@ -453,6 +454,7 @@ it("切换店铺后忽略已取消请求的晚到响应", async () => {
   await waitFor(() =>
     expect(within(screen.getByTestId("sales-kpis")).getByText("¥31")).toBeTruthy(),
   );
+  expect(detailReads).toHaveLength(1);
 });
 
 it("中心链接指定单日和店铺后显示实际范围且不先请求默认范围", async () => {

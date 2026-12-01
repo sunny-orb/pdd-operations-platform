@@ -2,6 +2,7 @@
 
 import json
 import logging
+from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
 from time import monotonic
@@ -12,12 +13,14 @@ from fastapi import APIRouter, Depends, Query, Request
 from app.api.aftersales_schemas import Analysis, Envelope, Meta, Options, Overview
 from app.api.homepage import observe_homepage
 from app.modules.aftersales.analysis import analysis
-from app.modules.aftersales.query import AfterQuery, options, overview
+from app.modules.aftersales.query import AfterQuery, options, overview, prefetch_overview_inputs
 from app.modules.aftersales.repository import snapshot
 from app.modules.aftersales.targets import add_target_ranges
 from app.modules.product_board.repository import BoardError, wire
 
 router = APIRouter(prefix="/api/v1/aftersales", tags=["售后分析"])
+# 浏览器单次十秒。等待共用冷输入计入快照核验耗时，留出回包时间。
+REPORT_ROW_WAIT_SECONDS = 8
 
 
 def query(
@@ -54,16 +57,20 @@ def calculate_overview(repo, scope):
     return Overview.model_validate(decimal_wire(data)).model_dump_json().encode()
 
 
-def overview_payload(repo, q, cache, *, defer_default=False):
-    """同报告和筛选共用经营结果；默认冷读可在验证事务外排队计算。"""
+def overview_scope(repo, q):
     default_id = repo.defaults[0]["id"] if repo.defaults else None
-    scope = replace(
+    return replace(
         q,
         report_id=None if q.report_id == default_id else q.report_id,
         view="category",
         page=1,
         size=25,
     )
+
+
+def overview_payload(repo, q, cache, *, defer_default=False):
+    """同报告和筛选共用经营结果；默认冷读可在验证事务外排队计算。"""
+    scope = overview_scope(repo, q)
     key = (repo.token, scope)
     payload = cache.get(key)
     if payload is None:
@@ -74,11 +81,39 @@ def overview_payload(repo, q, cache, *, defer_default=False):
     return payload
 
 
+@contextmanager
+def report_rows_snapshot(engine, report_id, token, *, rows_cache, row_keys=None):
+    """同批冷读最多等一次。等候前释放连接，重开快照仍验证调用者指定的报告和版本。"""
+    deadline = monotonic() + REPORT_ROW_WAIT_SECONDS
+    with snapshot(engine, report_id, token, rows_cache=rows_cache) as repo:
+        keys = repo.report_row_keys() if row_keys is None else row_keys(repo)
+        with rows_cache.loading_report(keys) as waiting:
+            if waiting is None:
+                yield repo
+                return
+    if not waiting.wait(max(0, deadline - monotonic())):
+        raise BoardError("QUERY_TIMEOUT", 504)
+    # 输入超预算或者另一视图出错时，这个请求仍按自己的报告/筛选读取并报告实际结果。
+    with snapshot(engine, report_id, token, rows_cache=rows_cache) as repo:
+        yield repo
+
+
+def overview_row_keys(repo, scope):
+    prefetch_overview_inputs(repo, scope)
+    return repo.report_row_keys()
+
+
 def cached_report(engine, cache, version, scope):
     """等待时不占连接；计算时重新固定报告及其版本，计算结果不含同步状态。"""
 
     def compute():
-        with snapshot(engine, scope.report_id, version, rows_cache=cache.rows) as repo:
+        with report_rows_snapshot(
+            engine,
+            scope.report_id,
+            version,
+            rows_cache=cache.rows,
+            row_keys=lambda repo: overview_row_keys(repo, scope),
+        ) as repo:
             return calculate_overview(repo, scope)
 
     return cache.get_or_compute((version, scope), compute)
@@ -204,7 +239,19 @@ def get_overview(
             data["style_actions"] = data["style_actions"][:3]
         return dict(data=data, meta=repo.metadata())
 
-    with snapshot(state.engine, q.report_id, data_version, rows_cache=cache.rows) as repo:
+    def uncached_row_keys(repo):
+        scope = overview_scope(repo, q)
+        if scope == AfterQuery() or cache.contains((repo.token, scope)):
+            return frozenset()
+        return overview_row_keys(repo, scope)
+
+    with report_rows_snapshot(
+        state.engine,
+        q.report_id,
+        data_version,
+        rows_cache=cache.rows,
+        row_keys=uncached_row_keys,
+    ) as repo:
         version = repo.token
         state.homepage_preparations["aftersales"].observe(version)
         payload = overview_payload(repo, q, cache, defer_default=True)
@@ -232,7 +279,8 @@ def get_analysis(
     q: Annotated[AfterQuery, Depends(query)],
     data_version: str | None = Query(None, min_length=1, max_length=100),
 ):
-    with snapshot(
+    read = report_rows_snapshot if q.view in ("category", "style", "quality") else snapshot
+    with read(
         request.app.state.engine,
         q.report_id,
         data_version,

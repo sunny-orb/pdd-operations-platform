@@ -14,6 +14,29 @@ from .contracts import SalesError
 from .datasets import READ_SPECS
 
 
+def shop_daily_rows(snapshot, start, end, shops, *, revenue_only=False):
+    """同一已发布版本只读取消费区间、店铺及所需列；保留店铺日原值与稳定顺序。"""
+    columns = "shop_id,business_date,shop_revenue"
+    if not revenue_only:
+        columns += (
+            ",shop_visitors,shop_views,product_visitors,product_views,buyers,orders,"
+            "source_aov,source_uv_value,source_conversion_rate"
+        )
+    return (
+        snapshot["connection"]
+        .execute(
+            sa.text(
+                f"SELECT {columns} FROM public.shop_daily_facts WHERE dataset_version_id=:v "
+                "AND business_date BETWEEN :start AND :end AND shop_id=ANY(:shops) "
+                "ORDER BY business_date,shop_id"
+            ),
+            dict(v=snapshot["versions"]["shop_daily"], start=start, end=end, shops=list(shops)),
+        )
+        .mappings()
+        .all()
+    )
+
+
 @contextmanager
 def read_snapshot(engine, version=None):
     if engine is None:
@@ -58,23 +81,13 @@ def read_snapshot(engine, version=None):
             ).hexdigest()
             if version is not None and token != version:
                 raise SalesError("DATA_VERSION_CHANGED", 409)
-            _SHOP_FACT_COLS = (
-                "shop_id,source_shop_name,business_date,"
-                "shop_revenue,shop_visitors,shop_views,product_visitors,product_views,"
-                "buyers,orders,source_aov,source_uv_value,source_conversion_rate"
-            )
-            facts = (
-                c.execute(
-                    sa.text(
-                        f"SELECT {_SHOP_FACT_COLS} FROM public.shop_daily_facts "
-                        "WHERE dataset_version_id=:v "
-                        "ORDER BY business_date,shop_id"
-                    ),
-                    dict(v=current["id"]),
-                )
-                .mappings()
-                .all()
-            )
+            observed = c.execute(
+                sa.text(
+                    "SELECT min(business_date),max(business_date) FROM public.shop_daily_facts "
+                    "WHERE dataset_version_id=:v"
+                ),
+                dict(v=current["id"]),
+            ).one()
             window = c.execute(
                 sa.text(
                     "SELECT MIN(window_start),MAX(window_end) FROM public.coverage_records "
@@ -110,7 +123,7 @@ def read_snapshot(engine, version=None):
                 versions=versions,
                 token=token,
                 version=current,
-                rows=facts,
+                observed=observed,
                 window=window,
                 attempt=attempt,
                 success=success,

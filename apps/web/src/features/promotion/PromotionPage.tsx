@@ -8,6 +8,7 @@ import {
   TableOutlined,
 } from "@ant-design/icons";
 import { DashboardLayout } from "../../shared/layouts/DashboardLayout";
+import { useDashboardEntryAnchor } from "../../shared/components/useDashboardEntryAnchor";
 import type { DashboardSectionLink } from "../../shared/components/DashboardSections";
 import { usePromotion } from "./data";
 import { StableContent } from "../../shared/components/StableContent";
@@ -39,6 +40,11 @@ export function PromotionPage() {
   );
   const meta = state.meta.data?.data;
   const data = state.overview.data?.data;
+  useDashboardEntryAnchor(
+    "promotion-diagnosis",
+    product && !!data,
+    !!state.invalid || !!state.meta.error || !!state.overview.error,
+  );
   // 当前筛选的已发布聚合包含记录时，唯一所选商品才是本页实际统计对象。
   const singleProduct =
     product && state.scope.products.length === 1 && data && data.current_record_count !== "0"

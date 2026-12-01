@@ -10,6 +10,7 @@ import {
 import { views } from "./state";
 import { AssistantPageContext } from "../../shared/assistant/AssistantContext";
 import { DashboardLayout } from "../../shared/layouts/DashboardLayout";
+import { useDashboardEntryAnchor } from "../../shared/components/useDashboardEntryAnchor";
 import { useAftersales } from "./data";
 import { Filters } from "./Filters";
 import { Brief } from "./Brief";
@@ -30,6 +31,11 @@ export function AftersalesPage() {
   const [expanded, setExpanded] = useState(false);
   const state = useAftersales(expanded);
   const data = state.overview.data?.data;
+  useDashboardEntryAnchor(
+    "aftersales-analysis",
+    !!data && !!state.analysis.data,
+    !!state.meta.error || !!state.overview.error || !!state.analysis.error,
+  );
   const meta = state.meta.isPlaceholderData ? state.overview.data?.meta : state.meta.data?.data;
   const sourceFailed = meta?.sources.some(
     (source) =>

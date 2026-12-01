@@ -395,6 +395,7 @@ def run_sales_targets(engine, archive_root, basis="original_gmv"):
 def query_targets(snapshot, start, cutoff, basis="original_gmv"):
     """固定RR版本；目标金额只取一次，按目标固定成员汇总数仓原值。"""
     from .query import number, ratio, total
+    from .repository import shop_daily_rows
 
     if basis != "original_gmv":
         raise SalesError("TARGET_BASIS_NOT_APPROVED")
@@ -445,10 +446,14 @@ def query_targets(snapshot, start, cutoff, basis="original_gmv"):
         for d in expected
     )
 
+    revenue_rows = shop_daily_rows(
+        snapshot, APPROVED_START, cutoff, set(MEMBERS) | chosen, revenue_only=True
+    )
+
     def actual(lo, hi, shops):
         observed = [
             r
-            for r in snapshot["rows"]
+            for r in revenue_rows
             if lo <= r["business_date"] <= hi
             and r["shop_id"] in shops
             and r["shop_revenue"] is not None

@@ -21,7 +21,7 @@ from .query import (
     ratio,
     selected_shops,
 )
-from .repository import read_snapshot
+from .repository import read_snapshot, shop_daily_rows
 from .source_policy import PROMOTION_CODES
 
 PROMOTION_METRICS = {
@@ -42,9 +42,8 @@ def read_performance_trend(engine, query):
     with read_snapshot(engine, query.data_version) as snapshot:
         shops = selected_shops(query)
         sales_by_day = defaultdict(list)
-        for row in snapshot["rows"]:
-            if row["shop_id"] in shops and query.date_from <= row["business_date"] <= query.date_to:
-                sales_by_day[row["business_date"]].append(row)
+        for row in shop_daily_rows(snapshot, query.date_from, query.date_to, shops):
+            sales_by_day[row["business_date"]].append(row)
         refunds = scoped_rows(snapshot, "shop_refunds", query, shops)
         refund_by_key = {(row["shop_id"], row["business_date"]): row for row in refunds}
         refund_connected = "shop_refunds" in snapshot["versions"]

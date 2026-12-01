@@ -2,9 +2,14 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
-from concurrent.futures import Future
-from contextlib import nullcontext
+from concurrent.futures import Future, wait
+from contextlib import contextmanager, nullcontext
 from threading import Lock
+from time import perf_counter
+
+
+class CacheWaitTimeout(TimeoutError):
+    """本次请求的缓存冷算排队时间已用完。"""
 
 
 class DefaultOverviewCache:
@@ -19,9 +24,11 @@ class DefaultOverviewCache:
         max_bytes: int = MAX_BYTES,
         max_total_bytes: int | None = None,
         compute_slot=None,
+        wait_seconds: float | None = None,
     ):
         self._lock = Lock()
         self._compute_slot = compute_slot
+        self._wait_seconds = wait_seconds
         self._computing: dict[Hashable, Future[bytes]] = {}
         self._entries: OrderedDict[Hashable, bytes] = OrderedDict()
         self._max_entries = max_entries
@@ -57,8 +64,31 @@ class DefaultOverviewCache:
         with self._lock:
             self._put(key, data)
 
-    def get_or_compute(self, key: Hashable, compute: Callable[[], bytes]) -> bytes:
-        """同键请求共用一次结果；首页冷算在取得共享名额后才由回调打开数据库。"""
+    @contextmanager
+    def _compute_admission(self, deadline):
+        slot = self._compute_slot
+        if deadline is None:
+            with slot or nullcontext():
+                yield
+            return
+        remaining = deadline - perf_counter()
+        if remaining <= 0 or (slot is not None and not slot.acquire(timeout=remaining)):
+            raise CacheWaitTimeout
+        try:
+            if perf_counter() >= deadline:
+                raise CacheWaitTimeout
+            yield
+        finally:
+            if slot is not None:
+                slot.release()
+
+    def get_or_compute(
+        self, key: Hashable, compute: Callable[[], bytes], *, deadline: float | None = None
+    ) -> bytes:
+        """同键共算；取调用者的绝对截止和实例等待上限中较早者，等候时不占数据库。"""
+        if self._wait_seconds is not None:
+            limit = perf_counter() + self._wait_seconds
+            deadline = min(deadline, limit) if deadline is not None else limit
         while True:
             with self._lock:
                 cached = self._get(key)
@@ -69,15 +99,24 @@ class DefaultOverviewCache:
                     pending = self._computing[key] = Future()
                     break
             try:
+                if deadline is not None:
+                    done, _ = wait((pending,), timeout=max(0, deadline - perf_counter()))
+                    if not done:
+                        raise CacheWaitTimeout
                 return pending.result()
+            except CacheWaitTimeout:
+                # 有期限的首个请求未获名额即退出；后台准备仍可接手实际尚未开始的计算。
+                if deadline is None:
+                    continue
+                raise
             except Exception:
-                if self._compute_slot is not None:
+                if self._compute_slot is not None or deadline is not None:
                     # 首页同批请求共用失败；下一次巡检或新请求再试，不逐个重跑宽查询。
                     raise
                 # 普通临时筛选沿用原有的等待者重试。
                 continue
         try:
-            with self._compute_slot or nullcontext():
+            with self._compute_admission(deadline):
                 data = compute()
                 with self._lock:
                     self._put(key, data)

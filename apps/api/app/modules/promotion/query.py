@@ -144,18 +144,13 @@ def select(repo, q, *, ignore="", date_scope=True, windows=None, metrics_only=Fa
     if windows is None and date_scope:
         windows = [(q.start, q.end)]
     if repo.mode == "store":
-        return [
-            r
-            for r in repo.rows_for_windows(windows)
-            if (not q.shop or r["source_shop_id"] == q.shop)
-            and (not q.channel or r["channel_code"] == q.channel)
-        ]
+        return repo.store_rows_for_windows(windows, q.shop, q.channel)
     if metrics_only and not any(q.product_filter_key):
         ids = repo.listing_ids_in_window(q.start, q.end)
         return repo.rows_for_windows(windows, listing_ids=ids, metrics_only=True)
     info = window_labels(repo, q.start, q.end)
     ids = {lid for lid, item in info.items() if matches(item, q, ignore)}
-    return repo.rows_for_windows(windows, listing_ids=ids)
+    return repo.rows_for_windows(windows, listing_ids=ids, metrics_only=metrics_only)
 
 
 def expected_store(q):
@@ -510,7 +505,7 @@ def overview(repo, q):
         top5=sorted(top, key=lambda r: (r["roi"], -r["date"].toordinal()))[:5],
         coverage=current_coverage,
         current_record_count=str(len(rows)),
-        dataset_record_count=str(sum(repo.date_counts.values())),
+        dataset_record_count=str(repo.record_count),
         windows=[
             dict(role="current", start=q.start, end=q.end),
             dict(role="previous", start=prior_q.start, end=prior_q.end),
@@ -526,9 +521,9 @@ def day_item(rows, strict=False):
 
 def days(repo, q):
     q.validate(repo)
-    rows = select(repo, q)
     items = []
     if repo.mode == "store":
+        rows = select(repo, q)
         for r in sorted(
             rows,
             key=lambda r: (r["date"], r["source_shop_id"], r["channel_code"], r["source_row_key"]),
@@ -557,10 +552,12 @@ def days(repo, q):
                 )
             )
     else:
-        grouped = defaultdict(list)
-        for row in rows:
-            grouped[row["date"]].append(row)
-        items = [dict(date=d, **day_item(grouped[d])) for d in sorted(grouped, reverse=True)]
+        ids = None
+        if any(q.product_filter_key):
+            info = window_labels(repo, q.start, q.end)
+            ids = [lid for lid, item in info.items() if matches(item, q)]
+        totals = repo.daily_product_totals(q.start, q.end, ids)
+        items = [dict(date=row["date"], **day_item([row])) for row in totals]
     total_rows = len(items)
     return dict(
         items=items[(q.page - 1) * q.size : q.page * q.size],

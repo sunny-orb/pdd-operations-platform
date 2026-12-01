@@ -31,11 +31,13 @@ const products = Array.from({ length: 125 }, (_, i) => ({
 }));
 function setup({
   optionsReply,
+  overviewReply,
   selectedReply,
   getVersion = () => "v1",
   entry = "/promotion?mode=product",
 }: {
   optionsReply?: (query: URLSearchParams) => Promise<ResponseLike | undefined>;
+  overviewReply?: () => Promise<ResponseLike>;
   selectedReply?: (query: URLSearchParams, signal?: AbortSignal) => Promise<ResponseLike>;
   getVersion?: () => string;
   entry?: string;
@@ -43,6 +45,7 @@ function setup({
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const fetch = vi.fn(async (url: string, init?: { signal: AbortSignal }) => {
     const query = new URL(url, "http://localhost").searchParams;
+    if (url.includes("/overview?") && overviewReply) return overviewReply();
     if (url.includes("/options/selected?") && selectedReply)
       return selectedReply(query, init?.signal);
     if (url.includes("/options?") && optionsReply) {
@@ -209,18 +212,50 @@ it("完整日期目录只取一次，切换条件保留全部选项，搜索只�
   expect(optionsCalls()).toHaveLength(1);
 });
 
-it("首次进入先加载筛选目录，经营查询不抢占选项请求，目录失败也不阻断指标", async () => {
+it("首次进入目录与总览独立加载，目录失败保留错误且不阻断其余经营查询", async () => {
   let release!: (value: ResponseLike) => void;
   const pending = new Promise<ResponseLike>((resolve) => {
     release = resolve;
   });
-  const { result, fetch } = setup({ optionsReply: async () => pending });
+  let releaseOverview!: (value: ResponseLike) => void;
+  const pendingOverview = new Promise<ResponseLike>((resolve) => {
+    releaseOverview = resolve;
+  });
+  const { result, fetch } = setup({
+    optionsReply: async () => pending,
+    overviewReply: async () => pendingOverview,
+  });
   await waitFor(() =>
     expect(fetch.mock.calls.some(([url]) => url.includes("/options?"))).toBe(true),
   );
-  expect(
-    fetch.mock.calls.some(([url]) => url.includes("/overview?") || url.includes("/days?")),
-  ).toBe(false);
+  await waitFor(() =>
+    expect(fetch.mock.calls.some(([url]) => url.includes("/overview?"))).toBe(true),
+  );
+  expect(fetch.mock.calls.some(([url]) => url.includes("/days?"))).toBe(false);
+  await act(async () =>
+    releaseOverview({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        meta: { data_version: "v1", request_id: "overview" },
+        data: {
+          metrics: {},
+          net: {},
+          series: [],
+          funnel: [],
+          top5: [],
+          coverage: {},
+          current_record_count: "0",
+          dataset_record_count: "0",
+          windows: [],
+          channel_summaries: [],
+        },
+      }),
+    }),
+  );
+  await waitFor(() => expect(result.current.overview.data).toBeTruthy());
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.includes("/days?"))).toBe(true));
+  expect(result.current.options.isPending).toBe(true);
   await act(async () =>
     release({ ok: false, status: 503, json: async () => ({ error: { code: "UNAVAILABLE" } }) }),
   );

@@ -15,7 +15,7 @@ from .datasets import READ_SPECS as SPECS
 from .promotion_history import effective_rows, history_rows, supplement_audit
 from .query import days, meta, number, ratio, total
 from .repository import read_snapshot
-from .source_policy import APPROVED_START, SHOPS, calendar_through
+from .source_policy import APPROVED_START, PROMOTION_CODES, SHOPS, calendar_through
 
 RATING_MIN, RATING_MAX, RATING_SCALE = 0, 1, 100
 
@@ -87,36 +87,21 @@ def source_info(snapshot, code):
     return cached[code]
 
 
-def scoped_rows(s, code, q, shops):
-    if code == "shop_channel_product_promotion":
-        warehouse = []
-        if code in s["versions"]:
-            warehouse = list(
-                s["connection"]
-                .execute(
-                    sa.text(
-                        "SELECT * FROM public.shop_channel_promotion_daily "
-                        "WHERE dataset_version_id=:v AND business_date BETWEEN :lo AND :hi "
-                        "AND shop_id = ANY(:shops)"
-                    ),
-                    dict(v=s["versions"][code], lo=q.date_from, hi=q.date_to, shops=shops),
-                )
-                .mappings()
-            )
-        rows = effective_rows(warehouse, history_rows(s["connection"], s["versions"]))
-        return [
-            r
-            for r in rows
-            if q.date_from <= r["business_date"] <= q.date_to and r["shop_id"] in shops
-        ]
-    if code not in s["versions"]:
+def _current_metric_rows(s, code, q, shops):
+    if not shops or code not in s["versions"]:
         return []
     spec = SPECS[code]
+    columns = (
+        "shop_id,business_date,reported_refund_amount"
+        if code == "shop_refunds"
+        else "shop_id,business_date,channel_code,spend,attributed_revenue,net_attributed_revenue,"
+        "attributed_deals,impressions,clicks"
+    )
     return (
         s["connection"]
         .execute(
             sa.text(
-                f"SELECT * FROM public.{spec.fact_table} WHERE dataset_version_id=:v AND"
+                f"SELECT {columns} FROM public.{spec.fact_table} WHERE dataset_version_id=:v AND"
                 f" {spec.date_column} BETWEEN :lo AND :hi AND shop_id = ANY(:shops)"
             ),
             dict(v=s["versions"][code], lo=q.date_from, hi=q.date_to, shops=shops),
@@ -124,6 +109,37 @@ def scoped_rows(s, code, q, shops):
         .mappings()
         .all()
     )
+
+
+def _product_channel(s, q, shops):
+    """仅范围内仓行有资格替换历史；范围外的历史仍完整保留在审计输出。"""
+    warehouse = _current_metric_rows(s, "shop_channel_product_promotion", q, shops)
+    history = history_rows(s["connection"], s["versions"])
+    selected = [
+        r
+        for r in history
+        if q.date_from <= r["business_date"] <= q.date_to and r["shop_id"] in shops
+    ]
+    return warehouse, history, effective_rows(warehouse, selected)
+
+
+def scoped_rows(s, code, q, shops):
+    if code == "shop_channel_product_promotion":
+        return _product_channel(s, q, shops)[2]
+    return _current_metric_rows(s, code, q, shops)
+
+
+def metric_inputs(s, q, shops):
+    """经营卡或六店明细在同一快照内各读一次相同范围的退款、推广输入。"""
+    product, star = PROMOTION_CODES
+    warehouse, history, selected = _product_channel(s, q, promotion_shops(product, shops))
+    return {
+        "shop_refunds": _current_metric_rows(s, "shop_refunds", q, shops),
+        product: selected,
+        star: _current_metric_rows(s, star, q, promotion_shops(star, shops)),
+        "warehouse": warehouse,
+        "history": history,
+    }
 
 
 def promotion_record_issues(rows, start, end, shops):
@@ -192,12 +208,12 @@ def refund_totals(pairs):
     )
 
 
-def enrich_metrics(s, q, data, shops):
+def enrich_metrics(s, q, data, shops, sales_rows, inputs):
     """退款匹配同店日；推广复用店铺推广公共计算，覆盖明细只作解释。"""
-    refunds = scoped_rows(s, "shop_refunds", q, shops)
+    refunds = [row for row in inputs["shop_refunds"] if row["shop_id"] in shops]
     sales = [
         r
-        for r in s["rows"]
+        for r in sales_rows
         if r["shop_id"] in shops
         and q.date_from <= r["business_date"] <= q.date_to
         and r["shop_revenue"] is not None
@@ -246,29 +262,16 @@ def enrich_metrics(s, q, data, shops):
         if "shop_refunds" in s["versions"]
         else "not_connected"
     )
-    history = history_rows(s["connection"], s["versions"])
-    warehouse = []
-    if "shop_channel_product_promotion" in s["versions"]:
-        warehouse = list(
-            s["connection"]
-            .execute(
-                sa.text(
-                    "SELECT * FROM public.shop_channel_promotion_daily WHERE dataset_version_id=:v"
-                ),
-                dict(v=s["versions"]["shop_channel_product_promotion"]),
-            )
-            .mappings()
-        )
     data["promotion_supplements"] = supplement_audit(
-        warehouse, history, q.date_from, q.date_to, shops
+        inputs["warehouse"], inputs["history"], q.date_from, q.date_to, shops
     )
     channels = []
     all_rows = []
-    for code in ("shop_channel_product_promotion", "shop_channel_star_shop"):
+    for code in PROMOTION_CODES:
         applicable = promotion_shops(code, shops)
         if not applicable:
             continue
-        rows = scoped_rows(s, code, q, applicable)
+        rows = [row for row in inputs[code] if row["shop_id"] in applicable]
         all_rows.extend(rows)
         metrics = store_metrics(rows, include_star=code == "shop_channel_star_shop")
         observed = {(r["shop_id"], r["business_date"]) for r in rows}

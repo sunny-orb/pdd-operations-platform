@@ -156,6 +156,7 @@ it("applies an explicit single payment day and source shop id before fetching fa
     expect.objectContaining({ from: "2026-09-15", to: "2026-09-15", shop: "spihw" }),
     "synthetic-v1",
     expect.any(AbortSignal),
+    undefined,
   );
   expect(getSalesResult).toHaveBeenCalledTimes(1);
 });
@@ -247,6 +248,7 @@ it.each(["", "?shop=spigf", "?month=2026-09&from=2026-09-15&to=2026-09-15"])(
     await waitFor(() =>
       expect(result.current.data.filters?.meta.data_version).toBe("synthetic-v2"),
     );
+    expect(vi.mocked(getSalesResult).mock.lastCall?.[3]).toBeUndefined();
     expect(result.current.data.scope.from).toBe(
       query.includes("from=") ? "2026-09-15" : "2026-10-01",
     );

@@ -9,6 +9,7 @@ import {
   ThunderboltOutlined,
 } from "@ant-design/icons";
 import { DashboardLayout } from "../../shared/layouts/DashboardLayout";
+import { useDashboardEntryAnchor } from "../../shared/components/useDashboardEntryAnchor";
 import { board } from "./contracts";
 import { ApiError } from "./api";
 import { useProducts, useResource } from "./data";
@@ -18,11 +19,7 @@ import { Risks } from "./Risks";
 import { Scores } from "./Scores";
 import { Days } from "./Days";
 import { Brief, Health, Metrics, Trends } from "./Overview";
-import {
-  useFilterScrollAnchor,
-  useOverviewPresentation,
-  useRiskEntryAnchor,
-} from "./useOverviewPresentation";
+import { useFilterScrollAnchor, useOverviewPresentation } from "./useOverviewPresentation";
 import { localTime } from "./format";
 import { dimensionValues } from "./scope";
 import { formatProductLevel } from "../../shared/products/levels";
@@ -36,7 +33,12 @@ export function ProductsPage() {
   const main = state.scope("main");
   const requestScope = main;
   const result = useResource("overview", board, requestScope, state);
-  useRiskEntryAnchor(!!result.data, !!result.error || !!state.metadata.error);
+  useDashboardEntryAnchor(
+    "risk",
+    !!result.data,
+    !!result.error || !!state.metadata.error,
+    "product-scores",
+  );
   const [active, setActive] = useState(["revenue"]);
   const presentation = useOverviewPresentation(result.data, requestScope, state.version);
   const { data, scope: shownScope } = presentation;

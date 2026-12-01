@@ -275,7 +275,7 @@ def risk_feed(repo, q):
         status=status,
         period=dict(start=q.start, end=q.end),
         evaluation_date=q.end,
-        latest_data_date=repo.end,
+        latest_data_date=repo.latest_data_date,
         baseline_period=dict(
             start=q.end - timedelta(days=risk_rules.BASELINE_DAYS), end=q.end - timedelta(days=1)
         ),

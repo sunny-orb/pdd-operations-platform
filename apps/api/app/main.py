@@ -7,11 +7,12 @@ from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
+from threading import Lock
 from time import perf_counter
 from uuid import uuid4
 
 import psycopg
-from anyio import CapacityLimiter, create_task_group, sleep, to_thread
+from anyio import CapacityLimiter, create_task_group, to_thread
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,13 +20,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException
 
-from app.api.aftersales import prewarm_aftersales_overview
+from app.api.aftersales import HistoricalReportPrewarm, prewarm_aftersales_overview
 from app.api.aftersales import router as aftersales_router
 from app.api.assistant import router as assistant_router
 from app.api.data_status import router as data_status_router
-from app.api.product_board import prewarm_default_overview
+from app.api.product_board import prewarm_products
 from app.api.product_board import router as products_router
-from app.api.promotion import prewarm_product_display
+from app.api.promotion import prewarm_promotion
 from app.api.promotion import router as promotion_router
 from app.api.published_versions import router as published_versions_router
 from app.api.sales import router as sales_router
@@ -37,7 +38,7 @@ from app.core.database_diagnostics import (
     install_sql_timing,
     request_database_metrics,
 )
-from app.core.overview_cache import DefaultOverviewCache
+from app.core.overview_cache import DefaultOverviewCache, HomepagePreparation, PreparationError
 from app.db.connection import build_engine
 from app.modules.aftersales.read_cache import AftersalesCache
 from app.modules.product_board.repository import BoardError
@@ -48,28 +49,46 @@ prewarm_logger = logging.getLogger("uvicorn.error.overview_prewarm")
 OVERVIEW_PREWARM_INTERVAL = 30
 
 
-async def run_overview_prewarm(engine, cache, prepare, label, limiter):
-    """各总览独立跟踪版本，共用一个后台计算名额。"""
-    version = None
+async def run_overview_prewarm(prepare, preparation, label, limiter, wake):
+    """每域一次版本检查，共用一个后台名额；失败保留旧结果并有限退避。"""
+    failures = 0
     while True:
         started = perf_counter()
         try:
-            version, size = await to_thread.run_sync(
-                prepare, engine, cache, version, limiter=limiter
-            )
+            version, size = await to_thread.run_sync(prepare, limiter=limiter)
+            failures = 0
             if size is not None:
                 prewarm_logger.info(
                     "%s预热 version=%s cached=%s bytes=%d elapsed_ms=%.2f",
                     label,
                     version,
-                    size <= cache.max_bytes,
+                    preparation.ready(),
                     size,
                     (perf_counter() - started) * 1000,
                 )
         except Exception as exc:
-            reason = exc.code if isinstance(exc, BoardError) else type(exc).__name__
+            failures = min(failures + 1, 4)
+            reason = (
+                exc.code if isinstance(exc, (BoardError, PreparationError)) else type(exc).__name__
+            )
+            database_failure = classify_database_failure(exc)
+            if database_failure:
+                failure_code = database_failure.code
+            elif isinstance(exc, BoardError) and exc.status >= 500:
+                failure_code = exc.code
+            elif isinstance(exc, PreparationError) or reason == "DATA_VERSION_CHANGED":
+                failure_code = None
+            else:
+                failure_code = "HOMEPAGE_PREPARATION_FAILED"
+            preparation.failed(failure_code)
             prewarm_logger.warning("%s预热未完成 reason=%s", label, reason)
-        await sleep(OVERVIEW_PREWARM_INTERVAL)
+        delay = OVERVIEW_PREWARM_INTERVAL * 2 ** max(0, failures - 1)
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=delay)
+            failures = 0
+        except TimeoutError:
+            pass
+        wake.clear()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -97,40 +116,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.state.engine = build_engine(configured)
         logger.info("API 启动；数据库配置=%s", application.state.engine is not None)
         try:
-            if configured.app_env == "production" and application.state.engine is not None:
+            if (
+                application.state.homepage_preparation_enabled
+                and application.state.engine is not None
+            ):
                 async with create_task_group() as tasks:
                     limiter = CapacityLimiter(1)
-                    tasks.start_soon(
-                        run_overview_prewarm,
-                        application.state.engine,
-                        application.state.product_overview_cache,
-                        prewarm_default_overview,
-                        "商品总览",
-                        limiter,
+                    state = application.state
+                    loop = asyncio.get_running_loop()
+
+                    def start_prewarm(key, label, prepare, *args):
+                        group = state.homepage_preparations[key]
+                        wake = asyncio.Event()
+                        group.on_version_change(partial(loop.call_soon_threadsafe, wake.set))
+                        job = partial(prepare, state.engine, *args, preparation=group)
+                        tasks.start_soon(run_overview_prewarm, job, group, label, limiter, wake)
+
+                    start_prewarm("products", "商品总览与风险", prewarm_products, state)
+                    start_prewarm("promotion", "商品推广总览与告警", prewarm_promotion, state)
+                    history = HistoricalReportPrewarm(
+                        state.homepage_preparations.values(), OVERVIEW_PREWARM_INTERVAL
                     )
-                    tasks.start_soon(
-                        run_overview_prewarm,
-                        application.state.engine,
-                        application.state.product_daily_overview_cache,
-                        partial(prewarm_default_overview, daily=True),
-                        "商品单日总览",
-                        limiter,
-                    )
-                    tasks.start_soon(
-                        run_overview_prewarm,
-                        application.state.engine,
-                        application.state.promotion_product_display_cache,
-                        prewarm_product_display,
-                        "商品推广默认总览",
-                        limiter,
-                    )
-                    tasks.start_soon(
-                        run_overview_prewarm,
-                        application.state.engine,
-                        application.state.aftersales_overview_cache,
-                        prewarm_aftersales_overview,
+                    start_prewarm(
+                        "aftersales",
                         "售后默认报告",
-                        limiter,
+                        partial(prewarm_aftersales_overview, history=history),
+                        state.aftersales_overview_cache,
+                        None,
                     )
                     try:
                         yield
@@ -139,6 +151,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else:
                 yield
         finally:
+            for preparation in application.state.homepage_preparations.values():
+                preparation.on_version_change(None)
+                preparation.failed()
             await application.state.assistant_resources.aclose()
             if application.state.engine is not None:
                 application.state.engine.dispose()
@@ -150,13 +165,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.assistant_agent_lock = asyncio.Lock()
     application.state.assistant_requests = deque()
     application.state.engine = None
-    application.state.product_overview_cache = DefaultOverviewCache()
-    application.state.product_scoped_overview_cache = DefaultOverviewCache(
+    # 首页宽查询仅用一个冷算名额；已命中结果和普通筛选不占此名额。
+    state = application.state
+    state.homepage_preparation_enabled = configured.app_env == "production"
+    homepage_slot = state.homepage_build_slot = Lock()
+    state.homepage_preparations = {
+        domain: HomepagePreparation() for domain in ("products", "promotion", "aftersales")
+    }
+    state.product_overview_cache = DefaultOverviewCache(compute_slot=homepage_slot)
+    state.product_scoped_overview_cache = DefaultOverviewCache(
         max_entries=4, max_total_bytes=512 * 1024
     )
-    application.state.product_daily_overview_cache = DefaultOverviewCache()
-    application.state.promotion_product_display_cache = DefaultOverviewCache()
-    application.state.aftersales_overview_cache = AftersalesCache()
+    state.product_daily_overview_cache = DefaultOverviewCache(compute_slot=homepage_slot)
+    state.product_risk_cache = DefaultOverviewCache(compute_slot=homepage_slot)
+    state.promotion_product_display_cache = DefaultOverviewCache(compute_slot=homepage_slot)
+    state.promotion_homepage_cache = DefaultOverviewCache(max_entries=2, compute_slot=homepage_slot)
+    state.aftersales_overview_cache = AftersalesCache(compute_slot=homepage_slot)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=configured.cors_origins,
@@ -201,6 +225,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.exception_handler(BoardError)
     async def handle_board_error(request: Request, error: BoardError):
+        if error.code == "HOMEPAGE_PREPARING":
+            return error_response(request, 503, error.code, "新版经营数据正在准备，请稍后重试")
         database_response = handle_database_error(request, error)
         if database_response is not None:
             return database_response
@@ -263,6 +289,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(weather_router)
     application.include_router(data_status_router)
     application.include_router(published_versions_router)
+
+    @application.get("/health/homepage-preparation", include_in_schema=False)
+    async def homepage_preparation():
+        """供候选实例切流前检查各域最近核验的准备结果，不占数据库或业务线程。"""
+        ready = all(group.ready() for group in application.state.homepage_preparations.values())
+        return {"status": "ready" if ready else "preparing"}
+
     return application
 
 

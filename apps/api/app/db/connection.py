@@ -1,8 +1,31 @@
 """惰性建立 PostgreSQL 连接，不在应用启动时创建业务表。"""
 
+from time import monotonic
+
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import Settings
+
+# 实测公网宽结果每次最多回传 32 行；只在显式迭代的经营事实查询使用服务端游标。
+FACT_READ_BATCH_ROWS = 32
+FACT_READ_SECONDS = 60
+
+
+class FactReadDeadlineExceeded(SQLAlchemyError):
+    """宽结果本次分批读取已用完预算。"""
+
+
+def fact_mappings(connection, statement, parameters):
+    """在调用方同一事务内分批读完宽结果，到期或异常会关闭游标；保留原行序和列类型。"""
+    deadline = monotonic() + FACT_READ_SECONDS
+    with connection.execute(
+        statement, parameters, execution_options={"yield_per": FACT_READ_BATCH_ROWS}
+    ) as result:
+        for batch in result.mappings().partitions(FACT_READ_BATCH_ROWS):
+            if monotonic() >= deadline:
+                raise FactReadDeadlineExceeded()
+            yield from batch
 
 
 def build_engine(settings: Settings) -> Engine | None:

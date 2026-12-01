@@ -22,6 +22,7 @@ import { useFilterScrollAnchor, useOverviewPresentation } from "./useOverviewPre
 import { localTime } from "./format";
 import { dimensionValues } from "./scope";
 import { formatProductLevel } from "../../shared/products/levels";
+import { latestProductObservation } from "../../shared/products/period";
 import "./prototype.css";
 import "./products.css";
 
@@ -104,7 +105,7 @@ export function ProductsPage() {
               }
             >
               <div className="updated" tabIndex={0}>
-                数据截止：{meta?.date_to ?? "—"}
+                数据截止：{(meta && latestProductObservation(meta)) ?? "—"}
               </div>
             </Tooltip>
           </header>

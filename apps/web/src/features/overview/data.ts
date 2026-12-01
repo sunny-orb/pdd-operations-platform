@@ -1,7 +1,7 @@
 import { waitForPublicationBaseline } from "../../shared/api/publishedVersions";
 import { useEffect, useRef, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { requestErrorText, shouldRetryRequest } from "../../shared/api/client";
+import { ApiError, requestErrorText, shouldRetryRequest } from "../../shared/api/client";
 import type { DomainId, DomainMeta, DomainPayload, DomainCard } from "./model";
 export type DomainDiagnostics = Omit<DomainPayload, "card"> & {
   cardPatch?: Pick<Partial<DomainCard>, "pairs" | "note">;
@@ -22,6 +22,7 @@ export type DomainState = {
   observationLoading?: boolean;
   observationError?: string | null;
   retained?: boolean;
+  preparing?: boolean;
   statusError?: string | null;
   refresh: () => void;
   refreshStatus?: () => void;
@@ -34,6 +35,9 @@ const queryPolicy = {
   refetchOnWindowFocus: false,
   refetchOnReconnect: false,
 };
+const preparationRetryDelays = [5_000, 12_000, 25_000, 45_000];
+const isPreparing = (error: unknown) =>
+  error instanceof ApiError && error.status === 503 && error.code === "HOMEPAGE_PREPARING";
 /** 只合并同一版本/范围的诊断；补充来源说明及异常数字，不重算基础指标。 */
 export function mergeDiagnostics(
   facts: DomainPayload,
@@ -62,7 +66,19 @@ export function useDomain<M>(spec: DomainSpec<M>): DomainState {
       return spec.meta(signal);
     },
     ...queryPolicy,
+    retry: (attempt, error) =>
+      isPreparing(error)
+        ? attempt < preparationRetryDelays.length
+        : shouldRetryRequest(attempt, error),
+    retryDelay: (attempt, error) =>
+      isPreparing(error) ? (preparationRetryDelays[attempt] ?? 0) : queryPolicy.retryDelay(attempt),
   });
+  const preparing = meta.isFetching && isPreparing(meta.failureReason);
+  const metaError = preparing
+    ? null
+    : isPreparing(meta.error)
+      ? "数据仍在更新，请稍后重试。"
+      : requestErrorText(meta.error);
   const version = meta.data?.version ?? "";
   const scope = JSON.stringify([meta.data?.date, meta.data?.scopeKey]);
   const enabled = Boolean(meta.data && version);
@@ -120,7 +136,7 @@ export function useDomain<M>(spec: DomainSpec<M>): DomainState {
     (diagnostics.isPending || (recoveringConflict && isConflict(diagnostics.error))),
   );
   const error =
-    requestErrorText(meta.error) ??
+    metaError ??
     visibleError(facts.error) ??
     (diagnosticError ? `风险与建议读取失败：${diagnosticError}` : null);
   const refresh = () => {
@@ -140,13 +156,16 @@ export function useDomain<M>(spec: DomainSpec<M>): DomainState {
     // 保留值的日期与其原版本一致，不能把新版元信息日期贴到旧指标上。
     meta: showingRetained ? retained?.meta : meta.data,
     data,
-    retained: showingRetained || (recoveringConflict && Boolean(data)),
+    retained:
+      showingRetained ||
+      (Boolean(data) && (preparing || isPreparing(meta.error) || recoveringConflict)),
+    preparing,
     loading: !data && (meta.isPending || (enabled && facts.isPending) || recoveringConflict),
     refreshing: meta.isFetching || facts.isFetching || diagnostics.isFetching || recoveringConflict,
     observationLoading,
     observationError: diagnosticError,
     error,
-    statusError: requestErrorText(meta.error),
+    statusError: metaError,
     refreshStatus: () => {
       void meta.refetch();
     },

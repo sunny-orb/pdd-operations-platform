@@ -26,9 +26,12 @@ def test_cold_rpa_overview_avoids_regrouping_fixed_period_rows(sales_pg, tmp_pat
         tmp_path,
     )
     statements = []
+    detail_reads = []
 
     def capture(c, cursor, statement, parameters, context, many):
         statements.append(statement)
+        if "LIMIT 300001" in statement:
+            detail_reads.append((getattr(cursor, "name", None), context.execution_options))
 
     cache = ReportRowsCache()
     sa.event.listen(sales_pg, "before_cursor_execute", capture)
@@ -44,6 +47,7 @@ def test_cold_rpa_overview_avoids_regrouping_fixed_period_rows(sales_pg, tmp_pat
     facts = [sql for sql in statements if "FROM public.read_" in sql]
     assert len(facts) == 6
     assert not any("GROUP BY" in sql for sql in facts)
+    assert detail_reads and all(name and opts.get("yield_per") == 32 for name, opts in detail_reads)
     with snapshot(sales_pg, rows_cache=cache) as repo:
         warm = decimal_wire(dict(data=overview(repo, AfterQuery()), meta=repo.metadata()))
     assert warm == cold

@@ -188,3 +188,47 @@ it("商品基础指标请求不等待风险接口，未读取风险不能当零�
   expect(data.card.pairs.find((p) => p.label === "观察异常对象")?.value).toBeNull();
   expect(fetcher.mock.calls.some(([path]) => path.includes("/risks"))).toBe(false);
 });
+
+it.each([null, "2025-11-01"])(
+  "只有历史或没有观察时，经营中心不将可选窗口的末日当成入仓日（%s）",
+  async (observed) => {
+    const fetcher = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        meta: { data_version: "v1" },
+        data: {
+          data_version: "v1",
+          date_from: "2026-10-01",
+          date_to: "2026-11-29",
+          observed_rows: "2",
+          product_count: "1",
+          success_at: null,
+          complete_through: null,
+          completeness: "unknown",
+          profile_basis: "source",
+          latest_attempt: {},
+          sources: [
+            {
+              dataset: "product_daily",
+              table: "daily",
+              version: "p1",
+              observed_through: observed,
+              received_at: null,
+              status: "observed",
+              completeness: "unknown",
+            },
+          ],
+        },
+      }),
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    const signal = new AbortController().signal;
+    const meta = await productsSpec.meta(signal);
+    expect(meta.date).toBeNull();
+    const result = await productsSpec.load(meta, signal);
+    const diagnostics = await productsSpec.loadDiagnostics!(meta, signal);
+    expect(result.card.value).toBeNull();
+    expect(diagnostics.observationState).toBe("not_available");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  },
+);

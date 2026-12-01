@@ -137,7 +137,7 @@ export const riskFeed = z.object({
   status: z.enum(["empty", "not_applicable", "insufficient_data", "partial", "evaluated"]),
   period: riskPeriod,
   evaluation_date: z.string(),
-  latest_data_date: z.string(),
+  latest_data_date: z.string().nullable(),
   baseline_period: riskPeriod,
   trend_period: riskPeriod,
   generation_method: z.literal("rules"),

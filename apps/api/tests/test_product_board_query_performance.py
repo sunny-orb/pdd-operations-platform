@@ -65,7 +65,7 @@ def test_risks_only_read_period_and_baseline_without_changing_full_scope_result(
 
     def record_sql(conn, cursor, statement, parameters, context, executemany):
         if "FROM public.read_product_daily_facts" in statement and "product_revenue" in statement:
-            fetched.append(cursor.rowcount)
+            fetched.append((statement, parameters))
             projections.append(statement.split(" FROM ", 1)[0])
 
     event.listen(sales_pg, "after_cursor_execute", record_sql)
@@ -80,7 +80,15 @@ def test_risks_only_read_period_and_baseline_without_changing_full_scope_result(
         event.remove(sales_pg, "after_cursor_execute", record_sql)
     needed = max(end - timedelta(days=59), min(start, finish - timedelta(days=7)))
     expected_rows = sum(needed.isoformat() <= row["dt"] <= finish.isoformat() for row in raw)
-    assert fetched and sum(fetched) == expected_rows
+    assert len(fetched) == 1
+    statement, parameters = fetched[0]
+    assert (parameters["start"], parameters["end"]) == (needed, finish)
+    # 数据库返回身份组；数出传输的事实位置，仍须只含实际必要窗口内的每条原行。
+    with sales_pg.connect() as c:
+        read_count = c.exec_driver_sql(
+            f"SELECT sum(cardinality(positions)) FROM ({statement}) AS packed", parameters
+        ).scalar_one()
+    assert read_count == expected_rows
     assert all(
         field not in projection
         for projection in projections
@@ -357,7 +365,7 @@ def test_overview_transport_deduplicates_identity_without_changing_rows(sales_pg
 
     def capture(conn, cursor, statement, parameters, context, executemany):
         if "FROM public.read_product_daily_facts" in statement:
-            reads.append(cursor.rowcount)
+            reads.append((statement, parameters))
 
     with snapshot(sales_pg) as repo:
         start = end - timedelta(days=61)
@@ -371,4 +379,9 @@ def test_overview_transport_deduplicates_identity_without_changing_rows(sales_pg
         assert actual[-3]["product_revenue"] == Decimal(raw[0]["transaction_amount"])
         assert actual[0]["visitors"] == 9007199254740997
         assert repo.overview_rows(start, end, listing_ids=[]) == []
-    assert reads and sum(reads) < len(actual), "总览只运输不重复的身份及分组原值"
+        assert len(reads) == 1
+        statement, parameters = reads[0]
+        group_count = repo.c.exec_driver_sql(
+            f"SELECT count(*) FROM ({statement}) AS packed", parameters
+        ).scalar_one()
+        assert group_count == 6 < len(actual), "总览只运输三件商品各自的两个名称组"

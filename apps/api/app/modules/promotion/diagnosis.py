@@ -227,10 +227,14 @@ def assess(current, previous, *, current_available=True, previous_available=True
 DIAGNOSIS_GROUPS = ("products", "flagged_products", "focused_products", "shops", "categories")
 
 
-def diagnosis(repo, q, *, detail="full"):
+def last_completed_day():
+    """推广诊断只使用上海时间已结束的经营日。"""
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+
+
+def diagnosis(repo, q, *, detail="full", evaluation_end=None):
     q.validate(repo)
-    yesterday = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
-    end = min(q.end, repo.end, yesterday)
+    end = min(q.end, repo.end, evaluation_end or last_completed_day())
     start = end - timedelta(days=6)
     previous_end = start - timedelta(days=1)
     previous_start = start - timedelta(days=7)
@@ -254,7 +258,9 @@ def diagnosis(repo, q, *, detail="full"):
             coverage=dict(completeness="unknown", complete_through=None),
             status_reason="店铺模式不使用商品SOP",
         )
-    rows = repo.rows_for_windows([(previous_start, end)])
+    rows = repo.rows_for_windows(
+        [(previous_start, end)], metrics_only=not any(q.product_filter_key)
+    )
     info = labels(repo, rows)
     selected = {lid: item for lid, item in info.items() if matches(item, q)}
     rows = [r for r in rows if r.get("listing_id") in selected]

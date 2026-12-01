@@ -39,8 +39,10 @@ def test_product_default_overview_prewarms_and_preserves_other_scopes(
 
     def count_overview(repo, q):
         data = original(repo, q)
-        calls.append((repo.token, q))
-        computed.set()
+        # 首页另准备最新单日完整总览；本测试计量原推荐范围及其筛选、历史、明细。
+        if not (q.start == q.end == date(2026, 10, 27)):
+            calls.append((repo.token, q))
+            computed.set()
         return data
 
     monkeypatch.setattr(promotion, "overview", count_overview)

@@ -1,11 +1,11 @@
 """M1只读协议；GET不触发上游访问或任务。"""
 
-import json
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from app.api.homepage import cached_response, observe_homepage
 from app.api.product_board_schemas import (
     CatalogData,
     Envelope,
@@ -46,8 +46,9 @@ def response(request, data, repo):
 
 
 @router.get("/meta", response_model=Envelope[MetaData])
-def meta(request: Request):
+def meta(request: Request, homepage: bool = False):
     with snapshot(request.app.state.engine) as repo:
+        observe_homepage(request, "products", repo.token, required=homepage)
         return response(request, repo.meta(), repo)
 
 
@@ -91,30 +92,46 @@ def cached_overview(
 
     def compute():
         with snapshot(engine, version) as repo:
-            calculate = filtered_overview if any(
-                (q.shop, q.operator, q.category, q.level, q.products, q.keyword)
-            ) else overview
+            calculate = (
+                filtered_overview
+                if any((q.shop, q.operator, q.category, q.level, q.products, q.keyword))
+                else overview
+            )
             data = OverviewData.model_validate(wire(calculate(repo, q)))
             return data.model_dump_json().encode()
 
     return cache.get_or_compute((version, q) if scoped else version, compute)
 
 
-def prewarm_default_overview(
-    engine, cache: DefaultOverviewCache, previous_version: str | None, daily: bool = False
-):
-    """只检查当前发布版本，换版时预计算，等待缓存期间不占连接。"""
+def cached_risks(engine, cache, q, version):
+    def compute():
+        with snapshot(engine, version) as repo:
+            data = RisksData.model_validate(wire(risk_feed(repo, q)))
+            return data.model_dump_json().encode()
+
+    return cache.get_or_compute((version, q), compute)
+
+
+def prewarm_products(engine, state, preparation):
+    """一个版本检查服务商品页默认总览、运营中心单日总览与默认31日风险。"""
     with snapshot(engine) as repo:
         version = repo.token
-        if version == previous_version:
+        if not preparation.needs_build(version):
             return version, None
-        q = default_overview_query(repo)
-        if daily:
-            latest = daily_overview_query(repo)
-            if latest == q:
-                return version, None
-            q = latest
-    return version, len(cached_overview(engine, cache, q, version))
+        period, daily = default_overview_query(repo), daily_overview_query(repo)
+    period_size = len(cached_overview(engine, state.product_overview_cache, period, version))
+    entries = [(state.product_overview_cache, version, period_size)]
+    if daily != period:
+        daily_size = len(
+            cached_overview(engine, state.product_daily_overview_cache, daily, version)
+        )
+        entries.append((state.product_daily_overview_cache, version, daily_size))
+    risk_size = len(cached_risks(engine, state.product_risk_cache, period, version))
+    entries.append((state.product_risk_cache, (version, period), risk_size))
+    # 长读使用固定快照；最后一项计算期间若已换版，不报告旧版本就绪。
+    with snapshot(engine, version):
+        preparation.publish(version, entries)
+    return version, sum(size for _, _, size in entries)
 
 
 @router.get("/overview", response_model=Envelope[OverviewData])
@@ -125,6 +142,7 @@ def get_overview(
 ):
     engine = request.app.state.engine
     with snapshot(engine, data_version) as repo:
+        request.app.state.homepage_preparations["products"].observe(repo.token)
         if q == default_overview_query(repo):
             cache = request.app.state.product_overview_cache
         elif q == daily_overview_query(repo):
@@ -133,10 +151,7 @@ def get_overview(
             cache = request.app.state.product_scoped_overview_cache
         scoped = cache is request.app.state.product_scoped_overview_cache
     payload = cached_overview(engine, cache, q, data_version, scoped=scoped)
-    return dict(
-        data=json.loads(payload),
-        meta=dict(data_version=data_version, request_id=request.state.request_id),
-    )
+    return cached_response(request, data_version, payload)
 
 
 @router.get("/risks", response_model=Envelope[RisksData])
@@ -145,8 +160,13 @@ def get_risks(
     q: Annotated[BoardQuery, Depends(query)],
     data_version: str = Query(min_length=1, max_length=100),
 ):
-    with snapshot(request.app.state.engine, data_version) as repo:
-        return response(request, risk_feed(repo, q), repo)
+    state = request.app.state
+    with snapshot(state.engine, data_version) as repo:
+        state.homepage_preparations["products"].observe(repo.token)
+        if q != default_overview_query(repo):
+            return response(request, risk_feed(repo, q), repo)
+    payload = cached_risks(state.engine, state.product_risk_cache, q, data_version)
+    return cached_response(request, data_version, payload)
 
 
 @router.get("/options", response_model=Envelope[OptionsData])

@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.db.connection import fact_mappings
 from app.modules.product_board.repository import BoardError
 
 from .rowset import exact_compaction
@@ -287,7 +288,8 @@ class Repository:
             )
             return [
                 dict(r)
-                for r in self.c.execute(
+                for r in fact_mappings(
+                    self.c,
                     sa.text(
                         f"SELECT {projection} "
                         f"FROM public.{table} WHERE dataset_version_id=:vid "
@@ -296,7 +298,7 @@ class Repository:
                         f"{ordering} LIMIT 300001"
                     ),
                     dict(vid=source["id"], start=start, end=end),
-                ).mappings()
+                )
             ]
 
         raw_rpa = rpa
@@ -324,7 +326,8 @@ class Repository:
             # 超出已证50位精确范围时维持原行顺序和原Decimal算法，不能因SQL重排改数字。
             result = [
                 dict(row)
-                for row in self.c.execute(
+                for row in fact_mappings(
+                    self.c,
                     sa.text(
                         f"SELECT {','.join(raw_fields)} FROM public.{table} "
                         "WHERE dataset_version_id=:vid AND row_kind='detail' "
@@ -333,7 +336,7 @@ class Repository:
                         "ORDER BY source_row_key"
                     ),
                     dict(vid=source["id"], start=start, end=end),
-                ).mappings()
+                )
             ]
         if rpa:
             for row in result:

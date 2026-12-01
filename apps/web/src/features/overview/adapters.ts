@@ -1,4 +1,4 @@
-import { defaultProductPeriod } from "../../shared/products/period";
+import { defaultProductPeriod, latestProductObservation } from "../../shared/products/period";
 import { z } from "zod";
 import { ApiError, getJson } from "../../shared/api/client";
 import { meta as productMeta, board, riskFeed } from "../products/contracts";
@@ -76,12 +76,12 @@ const dailyNote = "最新观察日；完整截至日未知，不能视为完整�
 export const productsSpec: DomainSpec<z.infer<typeof productMeta>> = {
   id: "products",
   async meta(signal) {
-    const { data: m } = await request("products/meta", productMeta, signal);
+    const { data: m } = await request("products/meta?homepage=true", productMeta, signal);
     return {
       id: "products",
       version: m.data_version,
       scopeKey: JSON.stringify(defaultProductPeriod(m)),
-      date: m.date_to || null,
+      date: latestProductObservation(m),
       completeThrough: m.complete_through,
       success: m.success_at,
       attempt: m.latest_attempt.finished_at ?? m.latest_attempt.started_at ?? null,
@@ -204,7 +204,11 @@ function promotionSources(m: PromotionMeta) {
 export const promotionSpec: DomainSpec<PromotionMeta> = {
   id: "promotion",
   async meta(signal) {
-    const { data: m, meta } = await request("promotion/meta?mode=product", promotionMeta, signal);
+    const { data: m, meta } = await request(
+      "promotion/meta?mode=product&homepage=true",
+      promotionMeta,
+      signal,
+    );
     const sources = promotionSources(m);
     // 不从多源拼接业务日期；主源已由负责域给出date_to。
     return {
@@ -436,7 +440,7 @@ export const salesSpec: DomainSpec<SalesRaw> = {
 export const aftersalesSpec: DomainSpec<z.infer<typeof aftersalesMeta>> = {
   id: "aftersales",
   async meta(signal) {
-    const { data: m } = await request("aftersales/meta", aftersalesMeta, signal);
+    const { data: m } = await request("aftersales/meta?homepage=true", aftersalesMeta, signal);
     return {
       id: "aftersales",
       version: m.data_version ?? "",

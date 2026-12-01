@@ -16,46 +16,310 @@ MARKER = "/.well-known/pdd-release"
 
 # 只读业务预热在候选API内执行；失败输出只含错误类别，不打印经营响应/环境。
 BUSINESS_PROBE = r"""
-import datetime,json,urllib.error,urllib.parse,urllib.request
-def get(path, query=None):
-    url='http://127.0.0.1:8000'+path
-    if query: url+='?'+urllib.parse.urlencode(query)
-    with urllib.request.urlopen(url,timeout=10) as response:
-        value=json.load(response)
-    if not isinstance(value,dict) or 'error' in value: raise ValueError('INVALID_BUSINESS_RESPONSE')
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+REQUEST_SECONDS = 10
+
+def get(path, query=None, *, timeout=REQUEST_SECONDS):
+    url = 'http://127.0.0.1:8000' + path
+    if query:
+        url += '?' + urllib.parse.urlencode(query)
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        if response.status != 200:
+            raise ValueError('INVALID_BUSINESS_RESPONSE')
+        value = json.load(response)
+    if not isinstance(value, dict) or 'error' in value:
+        raise ValueError('INVALID_BUSINESS_RESPONSE')
     return value
+
+def wait_prepared(deadline):
+    # 冷启动先让已有后台任务串行完成，只轮询候选进程内存。合计最多等三分钟。
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            response = get('/health/homepage-preparation', timeout=min(REQUEST_SECONDS, remaining))
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and sys.argv[1:] == ['--rollback']:
+                return False
+            raise
+        status = response.get('status')
+        if status == 'ready':
+            return True
+        if status != 'preparing':
+            raise ValueError('INVALID_HOMEPAGE_PREPARATION')
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise ValueError('HOMEPAGE_PREPARATION_TIMEOUT')
+
 def window(value, days=30):
-    data=value['data']; end=datetime.date.fromisoformat(data['date_to'])
-    start=max(datetime.date.fromisoformat(data['date_from']),end-datetime.timedelta(days=days-1))
-    return dict(date_from=str(start),date_to=str(end),data_version=value['meta']['data_version'])
+    data = value['data']
+    end = datetime.date.fromisoformat(data['date_to'])
+    first = datetime.date.fromisoformat(data['date_from'])
+    start = max(first, end - datetime.timedelta(days=days - 1))
+    return dict(date_from=str(start), date_to=str(end), data_version=value['meta']['data_version'])
+
 def compatible(value):
-    if isinstance(value,dict):
-        for k,v in value.items():
-            if k=='status' and isinstance(v,str) and (v=='pending_recompute' or v.startswith('incompatible')):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == 'status' and isinstance(item, str) and (
+                item == 'pending_recompute' or item.startswith('incompatible')
+            ):
                 raise ValueError('SCORE_NOT_COMPATIBLE')
-            compatible(v)
-    elif isinstance(value,list):
-        for item in value: compatible(item)
-def run():
+            compatible(item)
+    elif isinstance(value, list):
+        for item in value:
+            compatible(item)
+
+def check_result(condition):
+    if not condition:
+        raise ValueError('INVALID_HOMEPAGE_RESULT')
+
+def source_end(data, dataset, fallback=None):
+    return next((source['observed_through'] for source in data.get('sources', [])
+                 if source.get('dataset') == dataset and 'observed_through' in source), fallback)
+
+def before_window(observed, data):
+    return isinstance(observed, str) and (
+        datetime.date.fromisoformat(observed) < datetime.date.fromisoformat(data['date_from'])
+    )
+
+def homepage_data(path, query):
+    started = time.monotonic()
+    value = get('/api/v1/' + path, query)
+    if time.monotonic() - started > REQUEST_SECONDS:
+        raise TimeoutError('timed out')
+    meta = value.get('meta')
+    check_result(
+        isinstance(meta, dict) and query['data_version']
+        and meta.get('data_version') == query['data_version']
+    )
+    data = value.get('data')
+    check_result(isinstance(data, dict))
+    return data
+
+def decimal_fields(row, fields, *, exponent=False):
+    pattern = r'-?\d+(?:\.\d+)?' + (r'(?:[Ee][+-]?\d+)?' if exponent else '')
+    return isinstance(row, dict) and all(
+        key in row and (row[key] is None or isinstance(row[key], str) and re.fullmatch(pattern, row[key]))
+        for key in fields
+    )
+
+def check_product_day(query):
+    data = homepage_data('products/overview', query)
+    revenue = data.get('metrics', {}).get('revenue')
+    expected = dict(start=query['date_to'], end=query['date_to'])
+    check_result(
+        data.get('comparison_periods', {}).get('current') == expected
+        and decimal_fields(revenue, ('value', 'mom', 'yoy'), exponent=True)
+        and revenue.get('status') in ('observed', 'partial', 'missing')
+    )
+
+def check_risks(query):
+    risk = homepage_data('products/risks', query)
+    statuses = ('empty', 'not_applicable', 'insufficient_data', 'partial', 'evaluated')
+    check_result(
+        risk.get('period') == dict(start=query['date_from'], end=query['date_to'])
+        and risk.get('evaluation_date') == query['date_to']
+        and risk.get('latest_data_date') == query['date_to']
+        and risk.get('status') in statuses
+        and isinstance(risk.get('risks'), list)
+        and risk.get('total') == len(risk['risks'])
+    )
+
+def check_products(prepared, checks):
+    meta = get('/api/v1/products/meta', {'homepage': 'true'} if prepared else None)
+    query = window(meta, days=31)
+    daily = dict(query, date_from=query['date_to'])
+    has_current = True
+    if prepared:
+        data = meta['data']
+        check_result(
+            data.get('data_version') == query['data_version'] and data['date_from'] <= data['date_to']
+        )
+        last = source_end(data, 'product_daily', data['date_to'])
+        has_current = last == data['date_to']
+        if not has_current:
+            check_result(last is None or before_window(last, data))
+    if not has_current:
+        # 中心没有可读的本期观察日，仍验商品页默认期间返回真实空结果及既有评分。
+        result = homepage_data('products/overview', query)
+        revenue = result.get('metrics', {}).get('revenue', {})
+        expected = dict(start=query['date_from'], end=query['date_to'])
+        check_result(
+            result.get('comparison_periods', {}).get('current') == expected
+            and result.get('observed_rows') == '0' and revenue.get('status') == 'missing'
+            and 'value' in revenue and revenue['value'] is None
+        )
+    elif not prepared or daily != query:
+        get('/api/v1/products/overview', query)
+    compatible(get('/api/v1/products/scores', query))
+    if prepared and has_current:
+        checks.extend(((check_product_day, daily), (check_risks, query)))
+
+def check_promotion_day(daily):
+    overview = homepage_data('promotion/overview', daily)
+    series = overview.get('series')
+    roi = overview.get('metrics', {}).get('roi', {})
+    statuses = ('observed', 'partial', 'missing', 'no_records', 'zero_denominator')
+    check_result(
+        isinstance(series, list) and len(series) == 1 and isinstance(series[0], dict)
+        and series[0].get('date') == daily['date_to']
+        and isinstance(series[0].get('coverage'), dict)
+        and isinstance(roi, dict) and 'value' in roi and roi.get('status') in statuses
+    )
+
+def check_alerts(daily):
+    diagnosis = homepage_data('promotion/diagnosis', dict(daily, detail='alerts'))
+    yesterday = datetime.datetime.now(ZoneInfo('Asia/Shanghai')).date() - datetime.timedelta(days=1)
+    end = min(datetime.date.fromisoformat(daily['date_to']), yesterday)
+    period = dict(start=str(end - datetime.timedelta(days=6)), end=str(end))
+    check_result(
+        diagnosis.get('current_window') == period
+        and diagnosis.get('coverage', {}).get('observed_through') == daily['date_to']
+        and diagnosis.get('status') in ('ready', 'insufficient_evidence')
+        and isinstance(diagnosis.get('flagged_products'), list)
+        and diagnosis.get('counts', {}).get('flagged') == len(diagnosis['flagged_products'])
+    )
+
+def check_promotion(prepared, checks):
+    params = {'mode': 'product'}
+    if prepared:
+        params['homepage'] = 'true'
+    meta = get('/api/v1/promotion/meta', params)
+    data = meta['data']
+    if data['date_to'] is None:
+        rows = data.get('observed_rows')
+        last = source_end(data, 'product_promotion')
+        history_only = (
+            isinstance(rows, str) and re.fullmatch(r'[1-9]\d*', rows) and before_window(last, data)
+        )
+        check_result(
+            data.get('mode') == 'product' and (rows == '0' and last is None or history_only)
+            and data.get('recommended_from') is None and data.get('recommended_to') is None
+            and meta['meta'].get('data_version')
+            and data.get('data_version') == meta['meta']['data_version']
+        )
+        return
+    query = dict(window(meta), mode='product')
+    get('/api/v1/promotion/overview', dict(query, detail='display'))
+    get('/api/v1/promotion/diagnosis', dict(query, detail='summary'))
+    if prepared:
+        check_result(data.get('mode') == 'product')
+        daily = dict(query, date_from=query['date_to'])
+        checks.extend(((check_promotion_day, daily), (check_alerts, daily)))
+
+def check_sales_targets(filters):
+    # 中心始终读筛选提供的经营月，即使该月无已接目标或没有销售观察日。
+    data = filters['data']
+    month = data['default_month']
+    selected = [period for period in data['months'] if period['month'] == month]
+    check_result(len(selected) == 1)
+    target = homepage_data('sales/targets', dict(month=month, data_version=filters['meta']['data_version']))
+    check_result(
+        target.get('monthly_window') == dict(start=selected[0]['date_from'], end=selected[0]['date_to'])
+        and target.get('target_basis') == 'original_gmv'
+        and target.get('state') in ('observed_reference', 'partial', 'source_unavailable')
+        and decimal_fields(target, ('month_actual', 'month_target', 'month_ratio',
+                                    'annual_actual', 'annual_target', 'annual_ratio', 'gap'))
+    )
+
+def aftersales_metrics(rows, required):
+    if not isinstance(rows, list):
+        return False
+    by_key = {row['key']: row for row in rows if isinstance(row, dict) and 'key' in row}
+    return all(
+        decimal_fields(by_key.get(key), ('value',))
+        and by_key[key].get('status') in ('observed_reference', 'unavailable')
+        for key in required
+    )
+
+def check_aftersales(checks):
+    meta = get('/api/v1/aftersales/meta', {'homepage': 'true'})
+    data = meta['data']
+    version = data['data_version']
+    check_result(version == meta['meta']['data_version'])
+    report_id = data['default_report_id']
+    if report_id is None:
+        check_result(data.get('status') == 'source_unavailable' and data.get('observed_to') is None)
+        return
+    check_result(isinstance(report_id, str) and report_id and version)
+    checks.append((check_report, dict(report_id=report_id, data_version=version)))
+
+def check_report(query):
+    report_id = query['report_id']
+    overview = homepage_data('aftersales/overview', query)
+    report = overview.get('report')
+    check_result(
+        isinstance(report, dict) and report.get('id') == report_id
+        and datetime.date.fromisoformat(report['period_start']) <= datetime.date.fromisoformat(report['period_end'])
+        and aftersales_metrics(overview.get('metrics'), ('total_rate', 'inbound_amount'))
+        and aftersales_metrics(overview.get('risk_metrics'), ('total_amount',))
+        and isinstance(overview.get('priorities'), list) and isinstance(overview.get('actions'), list)
+        and isinstance(overview.get('decision', {}).get('status'), str)
+    )
+
+def run(preparation_deadline):
     get('/health/ready')
-    get('/api/v1/published-versions')
-    q=window(get('/api/v1/products/meta'), days=31)
-    get('/api/v1/products/overview',q)
-    compatible(get('/api/v1/products/scores',q))
-    q=window(get('/api/v1/promotion/meta',dict(mode='product')));q['mode']='product'
-    get('/api/v1/promotion/overview',dict(q,detail='display'))
-    get('/api/v1/promotion/diagnosis',dict(q,detail='summary'))
-    get('/api/v1/sales/filters')
+    prepared = wait_prepared(preparation_deadline)
+    versions = get('/api/v1/published-versions')
+    checks = []
+    check_products(prepared, checks)
+    check_promotion(prepared, checks)
+    filters = get('/api/v1/sales/filters')
+    if prepared:
+        checks.append((check_sales_targets, filters))
+        check_aftersales(checks)
     get('/api/v1/data-status')
-    w=get('/api/v1/weather/meta')['data']
-    if not w.get('default_publication_id') or not w.get('data_version'): raise ValueError('WEATHER_NOT_READY')
-    get('/api/v1/weather/publication',dict(publication_id=w['default_publication_id'],data_version=w['data_version']))
+    weather = get('/api/v1/weather/meta')['data']
+    if not weather.get('default_publication_id') or not weather.get('data_version'):
+        raise ValueError('WEATHER_NOT_READY')
+    get('/api/v1/weather/publication', dict(
+        publication_id=weather['default_publication_id'], data_version=weather['data_version']
+    ))
+    if not prepared:
+        return True
+    # 只模拟一次真实首页。六项均已准备，独立看板的其他检查留在上面的串行路径。
+    started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=len(checks)) as pool:
+        pending = [pool.submit(check, query) for check, query in checks]
+        try:
+            for result in pending:
+                result.result()
+        except ValueError as error:
+            # 上海跨日时销售窗口会推进，数据版本仍可相同；仅在发布标识确有变化时重核。
+            if str(error) == 'INVALID_HOMEPAGE_RESULT' and get('/api/v1/published-versions')['data'] != versions['data']:
+                return False
+            raise
+    if time.monotonic() - started > REQUEST_SECONDS:
+        raise TimeoutError('timed out')
+    # 业务请求可能发现新输入，上海换日也会改变诊断窗；只复查轻量版本头与内存状态。
+    if get('/api/v1/published-versions')['data'] != versions['data']:
+        return False
+    return get('/health/homepage-preparation').get('status') == 'ready'
+
+preparation_deadline = time.monotonic() + 180
 for attempt in range(2):
     try:
-        run()
-        break
+        if run(preparation_deadline):
+            break
+        if attempt:
+            raise ValueError('HOMEPAGE_PREPARATION_CHANGED')
     except urllib.error.HTTPError as error:
-        if error.code != 409 or attempt:
+        # 已就绪的候选也可能在下一次元信息请求前遇到换版。只接纳首页明确的准备状态。
+        changed = error.code == 409
+        if error.code == 503 and error.fp is not None:
+            try:
+                changed = json.loads(error.read(4096)).get('error', {}).get('code') == 'HOMEPAGE_PREPARING'
+            except (ValueError, AttributeError):
+                pass
+        if not changed or attempt:
             raise
 print('BUSINESS_PREWARM_OK')
 """
@@ -613,14 +877,15 @@ class Runtime:
         )
         candidate["api"] = self.one("api_" + slot, manifest["api"])
 
-    def warm(self, candidate):
+    def warm(self, candidate, *, rollback=False):
         self.use(candidate["manifest"])
         service = "api" if candidate["slot"] == "legacy" else "api_" + candidate["slot"]
         self.inspect(candidate["api"], service, candidate["manifest"]["api"])
         try:
-            result = self.docker(
-                ["exec", candidate["api"], "python", "-c", BUSINESS_PROBE]
-            )
+            command = ["exec", candidate["api"], "python", "-c", BUSINESS_PROBE]
+            if rollback:
+                command.append("--rollback")
+            result = self.docker(command)
         except subprocess.CalledProcessError as error:
             # 仅报告固定分类，不能回显进程命令、响应正文或原始stderr。
             tail = (
@@ -628,11 +893,13 @@ class Runtime:
                 if isinstance(error.stderr, str)
                 else []
             )
-            reason = (
-                "timeout"
-                if tail[-1:] == ["TimeoutError: timed out"]
-                else "process_error"
-            )
+            reasons = {
+                "TimeoutError: timed out": "timeout",
+                "ValueError: HOMEPAGE_PREPARATION_TIMEOUT": "homepage_preparation_timeout",
+                "ValueError: HOMEPAGE_PREPARATION_CHANGED": "homepage_preparation_changed",
+                "ValueError: INVALID_HOMEPAGE_RESULT": "homepage_result_invalid",
+            }
+            reason = reasons.get(tail[-1] if tail else "", "process_error")
             print(
                 json.dumps(
                     {
@@ -872,7 +1139,7 @@ class Runtime:
                 ]
             )
             old["api"] = self.one(service, old["manifest"]["api"])
-        self.warm(old)
+        self.warm(old, rollback=True)
 
     def drain_reverted(self, state):
         deadline = time.monotonic() + WAIT_SECONDS
@@ -1109,7 +1376,7 @@ class Handoff:
         self.runtime.prepare(candidate, state)
         state["phase"] = "prepared"
         self.save(state)
-        self.runtime.warm(candidate)
+        self.runtime.warm(candidate, rollback=rollback)
         state["old_workers"] = self.runtime.workers(state)
         state["phase"] = "switching"
         self.save(state)

@@ -2,7 +2,9 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
-from threading import Condition, Lock
+from concurrent.futures import Future
+from contextlib import nullcontext
+from threading import Lock
 
 
 class DefaultOverviewCache:
@@ -11,12 +13,16 @@ class DefaultOverviewCache:
     MAX_BYTES = 512 * 1024
 
     def __init__(
-        self, *, max_entries: int = 1, max_bytes: int = MAX_BYTES,
+        self,
+        *,
+        max_entries: int = 1,
+        max_bytes: int = MAX_BYTES,
         max_total_bytes: int | None = None,
+        compute_slot=None,
     ):
         self._lock = Lock()
-        self._condition = Condition(self._lock)
-        self._computing: set[Hashable] = set()
+        self._compute_slot = compute_slot
+        self._computing: dict[Hashable, Future[bytes]] = {}
         self._entries: OrderedDict[Hashable, bytes] = OrderedDict()
         self._max_entries = max_entries
         self.max_bytes = max_bytes
@@ -43,29 +49,126 @@ class DefaultOverviewCache:
         with self._lock:
             return self._get(key)
 
+    def contains(self, key: Hashable) -> bool:
+        with self._lock:
+            return key in self._entries
+
     def put(self, key: Hashable, data: bytes) -> None:
         with self._lock:
             self._put(key, data)
 
-    def get_or_compute(self, version: Hashable, compute: Callable[[], bytes]) -> bytes:
-        """同键合并计算，其他范围和热命中不等待；调用方等待时不占数据库连接。"""
-        with self._condition:
-            while True:
-                cached = self._get(version)
+    def get_or_compute(self, key: Hashable, compute: Callable[[], bytes]) -> bytes:
+        """同键请求共用一次结果；首页冷算在取得共享名额后才由回调打开数据库。"""
+        while True:
+            with self._lock:
+                cached = self._get(key)
                 if cached is not None:
                     return cached
-                if version not in self._computing:
-                    self._computing.add(version)
+                pending = self._computing.get(key)
+                if pending is None:
+                    pending = self._computing[key] = Future()
                     break
-                self._condition.wait()
+            try:
+                return pending.result()
+            except Exception:
+                if self._compute_slot is not None:
+                    # 首页同批请求共用失败；下一次巡检或新请求再试，不逐个重跑宽查询。
+                    raise
+                # 普通临时筛选沿用原有的等待者重试。
+                continue
         try:
-            data = compute()
-            with self._condition:
-                if self._max_entries == 1:
-                    self._entries.clear()
-                self._put(version, data)
+            with self._compute_slot or nullcontext():
+                data = compute()
+                with self._lock:
+                    self._put(key, data)
+                    del self._computing[key]
+                    pending.set_result(data)
             return data
-        finally:
-            with self._condition:
-                self._computing.discard(version)
-                self._condition.notify_all()
+        except BaseException as exc:
+            with self._lock:
+                del self._computing[key]
+                pending.set_exception(exc)
+            raise
+
+
+class PreparationError(RuntimeError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class HomepagePreparation:
+    """一个业务域最近核验的版本与必需缓存键；就绪查询只读内存。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._version = None
+        self._entries = None
+        self._valid_while = None
+        self._failure_code = None
+        self._wake = None
+
+    def _status(self):
+        if self._entries is None:
+            return self._failure_code or "preparing"
+        if self._valid_while is not None and not self._valid_while():
+            return self._failure_code or "preparing"
+        oversized = False
+        for cache, key, size in self._entries:
+            if cache.contains(key):
+                continue
+            if size > cache.max_bytes:
+                oversized = True
+            else:
+                return self._failure_code or "preparing"
+        return "uncached" if oversized else "ready"
+
+    def ready(self):
+        with self._lock:
+            return self._failure_code is None and self._status() == "ready"
+
+    def _observe(self, version):
+        if self._version != version:
+            self._version = version
+            self._entries = None
+            self._failure_code = None
+        return self._status()
+
+    def observe(self, version):
+        """请求或巡检看见新快照时，立即撤销旧版本的就绪状态。"""
+        with self._lock:
+            wake = self._wake if version != self._version else None
+            status = self._observe(version)
+        if wake is not None:
+            wake()
+        return status
+
+    def on_version_change(self, wake):
+        with self._lock:
+            self._wake = wake
+
+    def needs_build(self, version):
+        with self._lock:
+            if self._observe(version) in ("ready", "uncached"):
+                self._failure_code = None  # 巡检重新核到同版且结果仍在，恢复严格就绪。
+                return False
+            return True
+
+    def publish(self, version, entries, *, valid_while=None):
+        """新版本的全部适用结果均在容量内才报告就绪；允许确无经营范围的空组。"""
+        with self._lock:
+            if self._version != version:
+                raise PreparationError("PREPARATION_SUPERSEDED")
+            self._entries = tuple(entries)
+            self._valid_while = valid_while
+            self._failure_code = None
+            if self._status() == "preparing":
+                self._entries = None
+                raise PreparationError("PREPARATION_RESULT_UNAVAILABLE")
+
+    def failed(self, code=None):
+        with self._lock:
+            # 暂时借不到连接或读取超时，仍允许前台在自己核实同版后读取已完成结果。
+            if code not in ("DATABASE_BUSY", "DATABASE_UNAVAILABLE", "QUERY_TIMEOUT"):
+                self._entries = None
+            self._failure_code = code

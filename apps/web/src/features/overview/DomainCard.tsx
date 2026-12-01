@@ -87,7 +87,7 @@ export function DomainCard({ state }: { state: DomainState }) {
       </div>
       {state.loading && (
         <div className="m6-card-state">
-          <Spin size="small" /> 正在读取数据
+          <Spin size="small" /> {state.preparing ? "数据正在更新，完成后自动显示" : "正在读取数据"}
         </div>
       )}
       {state.retained && <small>当前显示上次可用数据 · {state.meta?.date ?? "日期未知"}</small>}

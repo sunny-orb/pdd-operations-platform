@@ -421,3 +421,71 @@ it("自动恢复预算耗尽后刷新状态不能再次隐藏持续409", async (
   await waitFor(() => expect(calls).toBe(3));
   expect(result.current.error).toContain("版本变化");
 });
+
+it("新访客等待换版时只按间隔读取元信息，准备完成才发送经营请求", async () => {
+  vi.useFakeTimers();
+  const { wrapper } = setup();
+  const preparing = new ApiError("正在准备", 503, "HOMEPAGE_PREPARING");
+  const readMeta = vi
+    .fn()
+    .mockRejectedValueOnce(preparing)
+    .mockResolvedValue(meta("products", "v2"));
+  const load = vi.fn(async () => payload("新版"));
+  const spec = { id: "products" as const, meta: readMeta, load };
+  const { result } = renderHook(() => useDomain(spec), { wrapper });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1200);
+  });
+  expect(readMeta).toHaveBeenCalledTimes(1);
+  expect(result.current.preparing).toBe(true);
+  expect(result.current.error).toBeNull();
+  expect(load).not.toHaveBeenCalled();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(4000);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(20);
+  });
+  expect(load).toHaveBeenCalledTimes(1);
+  expect(result.current.data?.card.value).toBe("新版");
+  expect(result.current.preparing).toBe(false);
+});
+
+it("数据更新期间保留旧日期和数值，有限重试耗尽后允许手动恢复", async () => {
+  vi.useFakeTimers();
+  const { wrapper } = setup();
+  const readMeta = vi
+    .fn()
+    .mockResolvedValueOnce(meta("aftersales", "v1"))
+    .mockRejectedValue(new ApiError("正在准备", 503, "HOMEPAGE_PREPARING"));
+  const load = vi.fn(async (m: DomainMeta) => payload(m.version));
+  const spec = { id: "aftersales" as const, meta: readMeta, load };
+  const { result } = renderHook(() => useDomain(spec), { wrapper });
+  const advance = async (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  await advance(20);
+  await advance(20);
+  act(() => result.current.refresh());
+  await advance(20);
+  expect(result.current.retained).toBe(true);
+  expect(result.current.meta?.date).toBe("2026-10-27");
+  expect(result.current.data?.card.value).toBe("v1");
+  expect(result.current.error).toBeNull();
+  await advance(180_000);
+  const finalCount = readMeta.mock.calls.length;
+  expect(finalCount).toBe(6);
+  expect(result.current.preparing).toBe(false);
+  expect(result.current.error).toMatch(/更新.*重试/);
+  expect(load).toHaveBeenCalledTimes(1);
+  await advance(180_000);
+  expect(readMeta).toHaveBeenCalledTimes(finalCount);
+  readMeta.mockResolvedValue({ ...meta("aftersales", "v2"), date: "2026-10-28" });
+  act(() => result.current.refresh());
+  await advance(20);
+  await advance(20);
+  expect(result.current.meta?.date).toBe("2026-10-28");
+  expect(result.current.data?.card.value).toBe("v2");
+  expect(result.current.error).toBeNull();
+});

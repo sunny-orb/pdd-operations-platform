@@ -8,6 +8,8 @@ import psycopg
 from sqlalchemy import Engine, event
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError
 
+from app.db.connection import FactReadDeadlineExceeded
+
 request_database_metrics: ContextVar[dict | None] = ContextVar(
     "request_database_metrics", default=None
 )
@@ -41,7 +43,7 @@ def classify_database_failure(error: Exception) -> DatabaseFailure | None:
     if any(isinstance(item, TimeoutError) for item in chain):
         return DatabaseFailure("DATABASE_BUSY", 503, "pool_checkout", types)
     states = {item.sqlstate for item in chain if isinstance(item, psycopg.Error)}
-    if "57014" in states:
+    if "57014" in states or any(isinstance(item, FactReadDeadlineExceeded) for item in chain):
         return DatabaseFailure("QUERY_TIMEOUT", 503, "sql_execute", types)
     if any(
         state and (state.startswith("08") or state in {"57P01", "57P02", "57P03", "53300"})

@@ -1,7 +1,9 @@
 """统一工具层的范围、版本与连续对话回归；领域取数另由真实PG套件验收。"""
 
 import asyncio
-from datetime import date
+from datetime import date, datetime
+from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -82,15 +84,28 @@ def test_selected_store_overall_and_all_products_do_not_expand_to_all_stores(bac
     assert backend[0][-1][1]["shop_id"] == ""
 
 
+@pytest.fixture
+def published_month(monkeypatch):
+    """店铺范围用例取合成数据所在月份，月初当天的日历不决定其结果。"""
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 11, 23, 12, tzinfo=ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr("app.modules.assistant.chat.datetime", clock)
+    monkeypatch.setattr(dashboard, "datetime", clock)
+
+
 @pytest.mark.parametrize("words", ["六店", "六个店铺", "6家店"])
-def test_actual_sales_in_all_six_shops_uses_the_published_sales_scope(backend, words):
+def test_actual_sales_in_all_six_shops_uses_the_published_sales_scope(
+    backend, published_month, words
+):
     q = f"这个月{words}实际已经卖了多少？"
     run = QueryRun(None, ChatScope(domain="sales", shop_id="spigf"), q)
     query(run, "sales_performance", all_shops=True)
     assert backend[0][-1][1]["shop_id"] == ""
 
 
-def test_unfiltered_sales_total_needs_no_confirmation_but_preserves_selected_store(backend):
+def test_unfiltered_sales_total_needs_no_confirmation_but_preserves_selected_store(
+    backend, published_month
+):
     q = "这个月已经卖了多少？"
     query(QueryRun(None, ChatScope(domain="sales"), q), "sales_performance", all_shops=True)
     assert backend[0][-1][1]["shop_id"] == ""

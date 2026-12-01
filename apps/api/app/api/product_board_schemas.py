@@ -191,7 +191,7 @@ class RisksData(BaseModel):
     status: Literal["empty", "not_applicable", "insufficient_data", "partial", "evaluated"]
     period: ComparisonPeriod
     evaluation_date: date
-    latest_data_date: date
+    latest_data_date: date | None
     baseline_period: ComparisonPeriod
     trend_period: ComparisonPeriod
     generation_method: Literal["rules"]

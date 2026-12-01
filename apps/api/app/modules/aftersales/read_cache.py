@@ -112,8 +112,8 @@ def decode_summary(data):
 class AftersalesCache(DefaultOverviewCache):
     """沿用原8MiB售后预算：4MiB结果 + 4MiB固定输入；不增加常驻数据预算。"""
 
-    def __init__(self):
-        super().__init__(max_entries=32, max_bytes=1024 * 1024)
+    def __init__(self, *, compute_slot=None):
+        super().__init__(max_entries=32, max_bytes=1024 * 1024, compute_slot=compute_slot)
         self.rows = ReportRowsCache()
 
     def _put(self, key, data):

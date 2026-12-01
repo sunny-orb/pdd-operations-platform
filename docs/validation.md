@@ -1,8 +1,10 @@
 # 验证与交付证据
 
-更新日期：2026-11-30。本文维护验收要求与证据入口；执行记录按日期放在 `validation/`，当前进度只见 [TODO](../TODO.md)。范围见[需求](requirements.md)，数据边界见[数据契约](data-contract.md)，调查见[来源证据](source-evidence.md)。测试、样例交付、真实接入与生产上线分别验收。
+更新日期：2026-12-01。本文维护验收要求与证据入口；执行记录按日期放在 `validation/`，当前进度只见 [TODO](../TODO.md)。范围见[需求](requirements.md)，数据边界见[数据契约](data-contract.md)，调查见[来源证据](source-evidence.md)。测试、样例交付、真实接入与生产上线分别验收。
 
 ## 验证记录索引
+
+[首页公网读取验收](validation/2026-12-01.md#homepage-public)（2026-12-01）。[故障时同版对照及公网去回方向测量](source-evidence.md#public-return-20261201)。
 
 [单款商品连续变更期间的线上复现与本地验收](validation/2026-11-30.md#assistant-product-period-followup) · [店铺销售筛选跟随与指定日期](validation/2026-11-30.md#assistant-page-date-scope) · [生产验收](validation/2026-11-30.md#assistant-period-production)（2026-11-30）。
 

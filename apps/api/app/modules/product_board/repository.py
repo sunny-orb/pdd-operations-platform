@@ -11,6 +11,8 @@ from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.db.listing_facts import grouped_listing_facts
+
 from . import read_queries
 from .comparison import PERIOD_FIELDS, PeriodSummary
 from .profile_rules import resolve_profile_fields
@@ -21,6 +23,7 @@ DEFINITION_REVISION = (
     "m1-board-query-v1:"
     + hashlib.sha256(
         Path(__file__).parents[1].joinpath("sales/source_policy.py").read_bytes()
+        + Path(__file__).parents[2].joinpath("db/listing_facts.py").read_bytes()
         + b"".join(
             Path(__file__).with_name(name).read_bytes()
             for name in (
@@ -152,15 +155,18 @@ class Repository:
             versions["product_daily"]["period_end"] - timedelta(days=59),
         )
         self.params = {code: r["id"] for code, r in versions.items()}
+        self.latest_data_date = connection.execute(
+            sa.text(
+                "SELECT max(business_date) FROM public.read_product_daily_facts "
+                "WHERE dataset_version_id=:product_daily"
+            ),
+            self.params,
+        ).scalar_one()
+        # 去年同期和前期扩展窗也在同一版本。只有本期有行时才以观察日收窄可选窗口。
         self.end = (
-            connection.execute(
-                sa.text(
-                    "SELECT max(business_date) FROM public.read_product_daily_facts "
-                    "WHERE dataset_version_id=:product_daily"
-                ),
-                self.params,
-            ).scalar_one()
-            or versions["product_daily"]["period_end"]
+            self.latest_data_date
+            if self.latest_data_date is not None and self.latest_data_date >= self.start
+            else versions["product_daily"]["period_end"]
         )
 
     def meta(self):
@@ -184,15 +190,16 @@ class Repository:
             ),
         ).one()
         coverage = {code: [] for code in CODES}
-        observed_through = {}
-        for code, table, field in (
-            ("product_daily", "read_product_daily_facts", "business_date"),
-            ("product_promotion", "read_product_promotion_records", "period_start"),
-        ):
-            observed_through[code] = self.c.execute(
-                sa.text(f"SELECT max({field}) FROM public.{table} WHERE dataset_version_id=:v"),
-                dict(v=self.params[code]),
-            ).scalar_one()
+        observed_through = {
+            "product_daily": self.latest_data_date,
+            "product_promotion": self.c.execute(
+                sa.text(
+                    "SELECT max(period_start) FROM public.read_product_promotion_records "
+                    "WHERE dataset_version_id=:product_promotion"
+                ),
+                self.params,
+            ).scalar_one(),
+        }
         for row in self.c.execute(
             sa.text(
                 "SELECT dataset_version_id,window_start,window_end,availability_state,"
@@ -364,10 +371,6 @@ class Repository:
         "source_product_id,source_product_name,"
         "views,visitors,favorites,buyers,orders,units,product_revenue"
     )
-    _RISK_COLS = (
-        "listing_id,business_date,source_shop_id,source_shop_name,"
-        "source_product_id,source_product_name,visitors,orders,product_revenue"
-    )
     _ADS_COLS = (
         "id,source_row_key,listing_id,period_start,source_shop_id,source_shop_name,"
         "source_product_id,source_product_name,"
@@ -412,56 +415,27 @@ class Repository:
         }
 
     def overview_rows(self, start, end, *, listing_ids=None):
-        """总览按相同身份运输日原值，按原序还原；候选筛选仍用小范围行读取。
-
-        不合并经营事实。金额按字符串运输避免JSON浮点；计数保持整数，
-        名称修订单独分组，窗口序号保留原稳定顺序。仅当前请求占用内存。
-        """
+        """默认总览按完整身份批量读取原值，指定候选时只读候选的事实。"""
         if listing_ids is not None:
             return self.rows(start, end, listing_ids=listing_ids, include_identity=False)
-        identity = (
-            "listing_id",
-            "source_shop_id",
-            "source_shop_name",
-            "source_product_id",
-            "source_product_name",
+        return grouped_listing_facts(
+            self.c,
+            table="read_product_daily_facts",
+            day="business_date",
+            day_key="business_date",
+            measures=(
+                "views",
+                "visitors",
+                "favorites",
+                "buyers",
+                "orders",
+                "units",
+                "product_revenue",
+            ),
+            order="business_date,source_shop_id,source_product_id,source_row_key",
+            where="dataset_version_id=:version AND business_date BETWEEN :start AND :end",
+            params=dict(version=self.params["product_daily"], start=start, end=end),
         )
-        facts = (
-            "business_date",
-            "views",
-            "visitors",
-            "favorites",
-            "buyers",
-            "orders",
-            "units",
-            "product_revenue",
-        )
-        sql = (
-            "SELECT "
-            + ",".join(identity)
-            + ",json_agg(json_build_array(position,business_date,views,visitors,favorites,"
-            "buyers,orders,units,product_revenue::text)) AS facts FROM (SELECT "
-            + ",".join((*identity, *facts))
-            + ",row_number() OVER (ORDER BY business_date,source_shop_id,source_product_id,"
-            "source_row_key) AS position FROM public.read_product_daily_facts "
-            "WHERE dataset_version_id=:v AND business_date BETWEEN :start AND :end) "
-            "AS selected GROUP BY " + ",".join(identity)
-        )
-        result = self.c.execute(
-            sa.text(sql), dict(v=self.params["product_daily"], start=start, end=end)
-        )
-        rows = []
-        for group in result.mappings():
-            base = {field: group[field] for field in identity}
-            for cells in group["facts"]:
-                position = cells[0] - 1
-                if position >= len(rows):
-                    rows.extend([None] * (position - len(rows) + 1))
-                values = cells[1:]
-                values[0] = date.fromisoformat(values[0])
-                values[-1] = None if values[-1] is None else Decimal(values[-1])
-                rows[position] = dict(base, **dict(zip(facts, values, strict=True)))
-        return rows
 
     def rows(
         self, start, end, *, ads=False, listing_ids=None, risk_only=False, include_identity=True
@@ -472,21 +446,28 @@ class Repository:
         table = "read_product_promotion_records" if ads else "read_product_daily_facts"
         code = "product_promotion" if ads else "product_daily"
         day = "period_start" if ads else "business_date"
-        cols = self._ADS_COLS if ads else self._RISK_COLS if risk_only else self._DAILY_COLS
-        if not include_identity and not ads and not risk_only:
-            cols = cols.removeprefix("id,")
-        condition = ""
+        where = f"dataset_version_id=:v AND {day} BETWEEN :start AND :end"
         params = dict(v=self.params[code], start=start, end=end)
         if listing_ids is not None:
-            condition = "AND " + read_queries.LISTING_FILTER + " "
+            where += " AND " + read_queries.LISTING_FILTER
             params.update(read_queries.listing_filter(listing_ids))
+        order = f"{day},source_shop_id,source_product_id,source_row_key"
+        if risk_only and not ads:
+            return grouped_listing_facts(
+                self.c,
+                table=table,
+                day=day,
+                day_key=day,
+                measures=("visitors", "orders", "product_revenue"),
+                order=order,
+                where=where,
+                params=params,
+            )
+        cols = self._ADS_COLS if ads else self._DAILY_COLS
+        if not include_identity and not ads:
+            cols = cols.removeprefix("id,")
         result = self.c.execute(
-            sa.text(
-                f"SELECT {cols} FROM public.{table} WHERE dataset_version_id=:v "
-                f"AND {day} BETWEEN :start AND :end "
-                f"{condition}"
-                f"ORDER BY {day},source_shop_id,source_product_id,source_row_key"
-            ),
+            sa.text(f"SELECT {cols} FROM public.{table} WHERE {where} ORDER BY {order}"),
             params,
         )
         # 列名只读取一次；避开每行Mapping包装，仍保留原值类型与稳定行序。

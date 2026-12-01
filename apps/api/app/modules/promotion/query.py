@@ -33,6 +33,10 @@ class PromotionQuery:
     page: int = 1
     size: int = 25
 
+    @property
+    def product_filter_key(self):
+        return self.shop, self.category, self.level, self.operator, self.keyword, self.products
+
     def validate(self, repo):
         if (
             repo.mode != self.mode
@@ -136,7 +140,7 @@ def matches(info, q, ignore=""):
     )
 
 
-def select(repo, q, *, ignore="", date_scope=True, windows=None):
+def select(repo, q, *, ignore="", date_scope=True, windows=None, metrics_only=False):
     if windows is None and date_scope:
         windows = [(q.start, q.end)]
     if repo.mode == "store":
@@ -146,6 +150,9 @@ def select(repo, q, *, ignore="", date_scope=True, windows=None):
             if (not q.shop or r["source_shop_id"] == q.shop)
             and (not q.channel or r["channel_code"] == q.channel)
         ]
+    if metrics_only and not any(q.product_filter_key):
+        ids = repo.listing_ids_in_window(q.start, q.end)
+        return repo.rows_for_windows(windows, listing_ids=ids, metrics_only=True)
     info = window_labels(repo, q.start, q.end)
     ids = {lid for lid, item in info.items() if matches(item, q, ignore)}
     return repo.rows_for_windows(windows, listing_ids=ids)
@@ -172,12 +179,14 @@ def coverage(repo, q, rows):
         ]
     else:
         # 固定来源范围中符合身份/资料的对象；不按某一天无行把对象从覆盖分母移除。
-        key = (q.shop, q.category, q.level, q.operator, q.keyword, q.products)
+        key = q.product_filter_key
         if key not in repo.coverage_member_cache:
-            info = window_labels(repo, repo.start, repo.end)
-            repo.coverage_member_cache[key] = sorted(
-                lid for lid, item in info.items() if matches(item, q)
-            )
+            if any(key):
+                info = window_labels(repo, repo.start, repo.end)
+                members = sorted(lid for lid, item in info.items() if matches(item, q))
+            else:
+                members = repo.listing_ids_in_window(repo.start, repo.end)
+            repo.coverage_member_cache[key] = members
         members = repo.coverage_member_cache[key]
         actual = {(r["date"], r["listing_id"]) for r in rows}
         missing = [
@@ -382,11 +391,11 @@ def overview(repo, q):
     windows = [(q.start if repo.mode == "product" else prior_q.start, q.end)]
     if prior_days:
         windows.append((min(prior_days), max(prior_days)))
-    selected_all = select(repo, q, windows=windows)
+    selected_all = select(repo, q, windows=windows, metrics_only=True)
     rows = [r for r in selected_all if q.start <= r["date"] <= q.end]
     current = all_metrics(repo, q, rows)
     before = (
-        select(repo, prior_q)
+        select(repo, prior_q, metrics_only=True)
         if repo.mode == "product"
         else [r for r in selected_all if prior_q.start <= r["date"] <= prior_q.end]
     )

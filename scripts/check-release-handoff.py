@@ -31,7 +31,7 @@ TRAEFIK = "traefik:v3.7.19"
 SERVER = r'''
 import json, os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 VERSION = os.environ.get("FIXTURE_VERSION", "unknown")
 ACTIVE = 0
@@ -43,7 +43,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         global ACTIVE
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
         if path == "/health/ready" and VERSION == "bad":
             self.send_error(503)
             return
@@ -60,12 +62,49 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/active":
             self.reply({"active": ACTIVE, "version": VERSION})
             return
-        self.reply({"status": "ok", "version": VERSION,
-                    "data": {"date_from": "2026-10-13", "date_to": "2026-11-12",
-                             "recommended_from": "2026-10-13",
-                             "default_publication_id": "fixture-weather",
-                             "data_version": "fixture-version"},
-                    "meta": {"data_version": "fixture-version"}})
+        if path == "/health/homepage-preparation":
+            if VERSION == "a":
+                self.send_error(404)
+            else:
+                self.reply({"status": "ready"})
+            return
+        end = "2020-11-12"
+        token = "fixture-version"
+        data = {"date_from": "2020-10-13", "date_to": end,
+                "recommended_from": "2020-10-14", "mode": "product", "observed_rows": "1",
+                "default_publication_id": "fixture-weather", "data_version": token}
+        if path == "/api/v1/products/overview":
+            data = {"comparison_periods": {"current": {"start": query["date_from"][0], "end": end}},
+                    "metrics": {"revenue": {"status": "missing", "value": None,
+                                           "mom": None, "yoy": None}}}
+        elif path == "/api/v1/products/risks":
+            data = {"period": {"start": "2020-10-13", "end": end}, "evaluation_date": end,
+                    "latest_data_date": end, "status": "empty", "risks": [], "total": 0}
+        elif path == "/api/v1/promotion/overview" and "detail" not in query:
+            data = {"series": [{"date": end, "coverage": {}}],
+                    "metrics": {"roi": {"value": None, "status": "no_records"}}}
+        elif path == "/api/v1/promotion/diagnosis" and query.get("detail") == ["alerts"]:
+            data = {"current_window": {"start": "2020-11-06", "end": end},
+                    "coverage": {"observed_through": end}, "counts": {"flagged": 0},
+                    "flagged_products": [], "status": "insufficient_evidence"}
+        elif path == "/api/v1/sales/filters":
+            data = {"default_month": "2020-11", "calendar_through": end, "months": [
+                {"month": "2020-11", "date_from": "2020-11-01", "date_to": end}]}
+        elif path == "/api/v1/sales/targets":
+            data = {"monthly_window": {"start": "2020-11-01", "end": end}, "target_basis": "original_gmv",
+                    "state": "source_unavailable", "month_actual": "0", "month_target": None,
+                    "month_ratio": None, "annual_actual": "0", "annual_target": None,
+                    "annual_ratio": None, "gap": None}
+        elif path == "/api/v1/aftersales/meta":
+            data = {"default_report_id": "fixture-report", "data_version": token, "status": "partial"}
+        elif path == "/api/v1/aftersales/overview":
+            data = {"report": {"id": "fixture-report", "period_start": "2020-11-01", "period_end": end},
+                    "metrics": [{"key": key, "value": None, "status": "unavailable"}
+                                for key in ("total_rate", "inbound_amount")],
+                    "risk_metrics": [{"key": "total_amount", "value": None, "status": "unavailable"}],
+                    "priorities": [], "actions": [], "decision": {"status": "pending_validation"}}
+        self.reply({"status": "ok", "version": VERSION, "data": data,
+                    "meta": {"data_version": token}})
 
     def reply(self, value):
         data = json.dumps(value).encode()

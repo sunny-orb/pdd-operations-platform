@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlalchemy as sa
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.db.listing_facts import grouped_listing_facts
 from app.modules.product_board.repository import BoardError, source_sync_status
 from app.modules.product_board.repository import Repository as ProductRepository
 from app.modules.sales.datasets import HISTORY_SPEC
@@ -28,6 +29,7 @@ def definition_revision():
         "m2-v1:"
         + hashlib.sha256(
             promotion_metrics.definition_revision().encode()
+            + shared.parent.joinpath("db/listing_facts.py").read_bytes()
             + b"".join(
                 shared.joinpath(name).read_bytes()
                 for name in (
@@ -113,8 +115,8 @@ class Repository:
         self.label_cache = {}
         self.coverage_member_cache = {}
 
-    def rows_for_windows(self, windows, listing_ids=None):
-        """读取必要日期窗的原行；商品可限定已按当前窗选定的身份，店铺沿用整行择源。"""
+    def rows_for_windows(self, windows, listing_ids=None, *, metrics_only=False):
+        """固定日期和身份读取原行；商品汇总/诊断可只取其使用的身份、日期及度量。"""
         if self.mode == "store":
             return [
                 row
@@ -134,6 +136,18 @@ class Repository:
         if listing_ids is not None:
             where.append("listing_id=ANY(:listing_ids)")
             params["listing_ids"] = list(listing_ids)
+        condition = " AND ".join(where)
+        if metrics_only:
+            return grouped_listing_facts(
+                self.c,
+                table="read_product_promotion_records",
+                day="period_start",
+                day_key="date",
+                measures=tuple(promotion_metrics.FIELDS.values()),
+                order="source_row_key,id",
+                where=condition,
+                params=params,
+            )
         return [
             dict(row)
             for row in self.c.execute(
@@ -143,7 +157,7 @@ class Repository:
                     "source_product_name,spend,attributed_revenue,net_attributed_revenue,"
                     "attributed_deals,impressions,clicks "
                     "FROM public.read_product_promotion_records "
-                    "WHERE " + " AND ".join(where) + " ORDER BY source_row_key,id"
+                    f"WHERE {condition} ORDER BY source_row_key,id"
                 ),
                 params,
             ).mappings()
@@ -208,7 +222,11 @@ class Repository:
 
     @cached_property
     def end(self):
-        return max(self.date_counts, default=None)
+        """当前可选范围的最近观察日；独立保留同一版本中的去年同期记录。"""
+        latest = max(self.date_counts, default=None)
+        if self.mode == "product" and latest and (self.start is None or latest < self.start):
+            return None
+        return latest
 
     @cached_property
     def profiles(self):
@@ -228,6 +246,19 @@ class Repository:
                     "WHERE dataset_version_id=:v AND period_start IS NOT NULL"
                 ),
                 dict(v=self.versions["product_promotion"]["id"]),
+            ).scalars()
+        )
+
+    def listing_ids_in_window(self, start, end):
+        """只取指定经营窗实际出现的有效商品身份，空筛选无需读取逐行名称和资料。"""
+        return sorted(
+            self.c.execute(
+                sa.text(
+                    "SELECT DISTINCT listing_id FROM public.read_product_promotion_records "
+                    "WHERE dataset_version_id=:v AND period_start BETWEEN :start AND :end "
+                    "AND listing_id IS NOT NULL AND listing_id<>''"
+                ),
+                dict(v=self.versions["product_promotion"]["id"], start=start, end=end),
             ).scalars()
         )
 
@@ -317,7 +348,7 @@ class Repository:
             )
             if self.mode == "product":
                 first = min(self.date_counts, default=None) if code == "product_promotion" else None
-                last = self.end if code == "product_promotion" else None
+                last = max(self.date_counts, default=None) if code == "product_promotion" else None
             else:
                 source_rows = [
                     r for r in self.rows if version and r["dataset_version_id"] == version["id"]

@@ -212,3 +212,26 @@ def test_project_failure_diagnostic_is_saved_without_driver_text(sales_pg, tmp_p
     }
     assert json.loads(stdout)["diagnostic"] == expected
     assert json.loads(archive)["datasets"]["product_daily"]["diagnostic"] == expected
+
+
+def test_project_query_cancel_has_safe_postgres_diagnostic(sales_pg, tmp_path, capsys):
+    import json
+
+    private = "pdd-test-only-not-for-logs"
+
+    def read():
+        with sales_pg.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL statement_timeout = 10")
+            conn.execute(sa.text("SELECT pg_sleep(0.1), CAST(:value AS text)"), {"value": private})
+
+    result = run_project(sales_pg, "source-slot:test", {"product_daily": read}, tmp_path)
+    stdout = capsys.readouterr().out
+    assert private not in stdout and "pg_sleep" not in stdout
+    value = json.loads(stdout)
+    assert value["diagnostic"] == {
+        "category": "project_database",
+        "code": "QUERY_TIMEOUT",
+        "stage": "sql_execute",
+        "sqlstate": "57014",
+    }
+    assert result["status"] == "failed"

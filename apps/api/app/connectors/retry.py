@@ -3,7 +3,11 @@
 from dataclasses import dataclass
 from time import sleep
 
+import psycopg
 from pymysql.err import ProgrammingError
+from sqlalchemy.exc import DBAPIError
+
+from app.core.database_diagnostics import classify_database_failure
 
 _CONCURRENCY_LIMIT = "warehouse_concurrency_limit"
 _QUERY_STAGES = ("latest", "projection")
@@ -27,6 +31,14 @@ def _query_category(exc):
 
 def safe_diagnostic(exc: BaseException) -> dict[str, str | int]:
     """返回可写入运行日志的白名单诊断，驱动原文仅用于判别类别。"""
+    if isinstance(exc, DBAPIError) and isinstance(exc.orig, psycopg.Error):
+        failure = classify_database_failure(exc)
+        result = {"category": "project_database"}
+        if failure:
+            result.update(code=failure.code, stage=failure.stage)
+        if exc.orig.sqlstate:
+            result["sqlstate"] = exc.orig.sqlstate
+        return result
     diagnostic: dict[str, str | int] = {"category": _query_category(exc)}
     if isinstance(exc, ProgrammingError):
         context = getattr(exc, "_warehouse_query_context", None)

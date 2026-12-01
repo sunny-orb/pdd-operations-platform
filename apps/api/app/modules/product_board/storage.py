@@ -1,13 +1,16 @@
 """M1受控版本接收：短事务分批落draft，最终全投影复核后原子发布四输入。"""
 
+import hashlib
 import json
 import os
-from datetime import timedelta
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
 import sqlalchemy as sa
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import aggregate_order_by, insert
 
 from app.modules import fact_content
 from app.modules.archive_payload import read_payload_text
@@ -23,6 +26,17 @@ FACT_TABLES = dict(
     product_promotion="product_promotion_records",
     profile_links="profile_listing_links",
 )
+IDENTITY_FIELDS = {
+    "profile_records": (),
+    "product_daily": ("source_shop_id", "source_product_id", "business_date"),
+    "product_promotion": (
+        "source_shop_id",
+        "source_product_id",
+        "period_start",
+        "period_end",
+        "source_granularity",
+    ),
+}
 REVISION = "m1-board-v2-1"
 
 
@@ -45,6 +59,74 @@ def producer_hash():
 
 
 LOADED_PRODUCER_HASH = producer_hash()
+
+
+def _verification_value(value):
+    """JSON 中整数与原文区分；定点数保留所有小数位，日期和时刻不依赖会话格式。"""
+    if isinstance(value, Decimal):
+        numeric = str(value)
+        # PG 输出定点文本。极小值需展开；正指数的原始精度不能在 NUMERIC 中保留。
+        return format(value, "f") if "E-" in numeric else numeric
+    if isinstance(value, datetime):
+        if value.utcoffset() is not None:
+            value = value.astimezone(UTC).replace(tzinfo=None)
+        return value.isoformat(timespec="microseconds")
+    if isinstance(value, date):
+        return value.isoformat()
+    raise TypeError("UNSUPPORTED_PROJECTION_TYPE")
+
+
+def _verification_column(column):
+    if isinstance(column.type, sa.Numeric):
+        return sa.cast(column, sa.Text)
+    if isinstance(column.type, sa.DateTime):
+        stamp = sa.func.timezone("UTC", column) if column.type.timezone else column
+        return sa.func.to_char(stamp, 'YYYY-MM-DD"T"HH24:MI:SS.US')
+    if isinstance(column.type, sa.Date):
+        return sa.func.to_char(column, "YYYY-MM-DD")
+    return column
+
+
+def verify_stored_projection(connection, table, version, rows):
+    """单遍读取指定逻辑版本；与完整输入逐行 SHA-256 的有序多重集分桶对账。"""
+    scope = table.c.dataset_version_id == version
+    if not rows:
+        if connection.scalar(sa.select(sa.select(1).select_from(table).where(scope).exists())):
+            raise ValueError("STORED_PROJECTION_MISMATCH")
+        return
+
+    names = sorted(rows[0])
+    keys = rows[0].keys()
+    groups = defaultdict(list)
+    for row in rows:
+        if row.keys() != keys:
+            raise ValueError("STORED_PROJECTION_MISMATCH")
+        encoded = json.dumps(
+            [row[name] for name in names],
+            default=_verification_value,
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        digest = hashlib.sha256(encoded).digest()
+        groups[digest[0]].append(digest)
+    expected = {
+        bucket: (len(values), hashlib.sha256(b"".join(sorted(values))).digest())
+        for bucket, values in groups.items()
+    }
+
+    values = sa.func.json_build_array(*[_verification_column(table.c[name]) for name in names])
+    encoded = sa.func.convert_to(sa.cast(values, sa.Text), "UTF8")
+    hashes = sa.select(sa.func.sha256(encoded).label("digest")).where(scope).cte("row_hashes")
+    hashes = hashes.prefix_with("MATERIALIZED")  # 分桶与有序聚合共用一次实际行摘要。
+    digest = hashes.c.digest
+    bucket = sa.func.get_byte(digest, 0)
+    ordered = sa.func.string_agg(digest, aggregate_order_by(sa.literal(b""), digest))
+    result = connection.execute(
+        sa.select(bucket, sa.func.count(), sa.func.sha256(ordered)).group_by(bucket)
+    )
+    actual = {group: (count, checksum) for group, count, checksum in result}
+    if actual != expected:
+        raise ValueError("STORED_PROJECTION_MISMATCH")
 
 
 def _profile_rows(records, version):
@@ -83,47 +165,47 @@ class ProductBoardStore:
             )
         }
 
+    def _restore_current_sources(self, codes, pinned, heartbeat):
+        """在同一快照固定所需来源头，逐来源读取其原归档并核对已发布内容指纹。"""
+        from .incremental import restore_baseline
+
+        if not codes:
+            return {}, {}
+        with (
+            self.engine.connect().execution_options(isolation_level="REPEATABLE READ") as c,
+            c.begin(),
+        ):
+            c.execute(sa.text("SET TRANSACTION READ ONLY"))
+            versions = {
+                r["dataset_code"]: dict(r)
+                for r in c.execute(
+                    sa.text(
+                        "SELECT v.* FROM public.current_datasets d "
+                        "JOIN public.dataset_versions v ON v.id=d.version_id "
+                        "WHERE v.state='published' AND v.origin_kind='source' "
+                        "AND d.dataset_code=ANY(:codes)"
+                    ),
+                    dict(codes=list(codes)),
+                ).mappings()
+            }
+            if versions.keys() != set(codes):
+                raise ValueError("SOURCE_INPUT_MISSING")
+            pinned.update({code: version["id"] for code, version in versions.items()})
+            ensure_online(c, pinned.values())
+        rows = {}
+        for code, version in versions.items():
+            _, rows[code] = restore_baseline(
+                self, code, version, heartbeat, manifests=self.baseline_manifests
+            )
+        return versions, rows
+
     def rebuild_profiles(self):
         """固定已发布三来源重建关系；不接上游，不重写事实/来源时间，返回发布摘要。"""
         source_versions = {}
 
         def receive(heartbeat):
-            rows = {}
-            with (
-                self.engine.connect().execution_options(isolation_level="REPEATABLE READ") as c,
-                c.begin(),
-            ):
-                c.execute(sa.text("SET TRANSACTION READ ONLY"))
-                versions = {
-                    r["dataset_code"]: dict(r)
-                    for r in c.execute(
-                        sa.text(
-                            "SELECT v.* FROM public.current_datasets d "
-                            "JOIN public.dataset_versions v ON v.id=d.version_id "
-                            "WHERE v.state='published' AND v.origin_kind='source' "
-                            "AND d.dataset_code=ANY(:codes)"
-                        ),
-                        dict(codes=list(TABLES)),
-                    ).mappings()
-                }
-                if set(versions) != set(TABLES):
-                    raise ValueError("SOURCE_INPUT_MISSING")
-                for code, version in versions.items():
-                    source_versions[code] = version["id"]
-                    table = fact_content.read_table(c, FACT_TABLES[code])
-                    columns = [
-                        col for col in table.c if col.name not in ("id", "dataset_version_id")
-                    ]
-                    rows[code] = [
-                        dict(r)
-                        for r in c.execute(
-                            sa.select(*columns)
-                            .where(table.c.dataset_version_id == version["id"])
-                            .order_by(table.c.source_row_key)
-                        ).mappings()
-                    ]
-                    heartbeat()
-                return versions["product_daily"]["period_end"], rows
+            versions, rows = self._restore_current_sources(TABLES, source_versions, heartbeat)
+            return versions["product_daily"]["period_end"], rows
 
         return self.run(receive, _source_versions=source_versions)
 
@@ -135,32 +217,7 @@ class ProductBoardStore:
         reused = {}
 
         def merge(heartbeat):
-            rows = {}
-            with (
-                self.engine.connect().execution_options(isolation_level="REPEATABLE READ") as c,
-                c.begin(),
-            ):
-                c.execute(sa.text("SET TRANSACTION READ ONLY"))
-                for code in TABLES.keys() - selected:
-                    vid = c.scalar(
-                        sa.text("SELECT version_id FROM current_datasets WHERE dataset_code=:code"),
-                        {"code": code},
-                    )
-                    if vid is None:
-                        raise ValueError("SOURCE_INPUT_MISSING")
-                    reused[code] = vid
-                    table = fact_content.read_table(c, FACT_TABLES[code])
-                    columns = [
-                        col for col in table.c if col.name not in ("id", "dataset_version_id")
-                    ]
-                    rows[code] = [
-                        dict(r)
-                        for r in c.execute(
-                            sa.select(*columns)
-                            .where(table.c.dataset_version_id == vid)
-                            .order_by(table.c.source_row_key)
-                        ).mappings()
-                    ]
+            _, rows = self._restore_current_sources(TABLES.keys() - selected, reused, heartbeat)
             heartbeat()
             end, received = receive(heartbeat)
             if set(received) != selected:
@@ -178,6 +235,8 @@ class ProductBoardStore:
         self.changes = []
         self.incremental_baselines = {}
         self.incremental_receipts = {}
+        self.baseline_identities = {}
+        self.baseline_manifests = {}
         self.reconcile_sources = set()
         task = self.tables["task_runs"]
         run = str(uuid4())
@@ -252,18 +311,6 @@ class ProductBoardStore:
                     raise ValueError("SOURCE_INPUT_MISSING")
                 if producer_hash() != code_hash:
                     raise ValueError("PRODUCER_CODE_CHANGED")
-                # 局部更新也必须保护未重新接收的依赖归档，不能发布缺档的派生版本。
-                with c.begin():
-                    ensure_online(c, reuse_sources.values())
-                    for source_version in reuse_sources.values():
-                        retained = c.scalar(
-                            sa.select(self.tables["dataset_versions"].c.retained_input_ref).where(
-                                self.tables["dataset_versions"].c.id == source_version
-                            )
-                        )
-                        if not retained:
-                            raise ValueError("ARCHIVE_RESTORE_REQUIRED")
-                        require_archive(retained)
                 # 完整来源内容及派生输入均相同时引用既有证据，尚未创建归档目录。
                 with c.begin():
                     unchanged = self._unchanged(c, rows, end, reuse_sources)
@@ -289,6 +336,20 @@ class ProductBoardStore:
                         rows={k: len(v) for k, v in rows.items()},
                         end=str(end),
                     )
+                # 已变化的局部更新同样保护依赖归档；共享该目录的版本只需核对一次。
+                if reuse_sources:
+                    v = self.tables["dataset_versions"]
+                    with c.begin():
+                        ensure_online(c, reuse_sources.values())
+                        retained = c.scalars(
+                            sa.select(v.c.retained_input_ref)
+                            .distinct()
+                            .where(v.c.id.in_(reuse_sources.values()))
+                        ).all()
+                    for reference in retained:
+                        if not reference:
+                            raise ValueError("ARCHIVE_RESTORE_REQUIRED")
+                        require_archive(reference)
                 archive = self.archive_root / run
                 archive.mkdir(parents=True, mode=0o700)
                 os.chmod(archive, 0o700)
@@ -434,6 +495,8 @@ class ProductBoardStore:
                     )
                 raise
             finally:
+                self.baseline_identities.clear()
+                self.baseline_manifests.clear()
                 c.execute(sa.text("SELECT pg_advisory_unlock(hashtext('m1-product-board'))"))
                 c.commit()
 
@@ -520,9 +583,11 @@ class ProductBoardStore:
             raise ValueError("SOURCE_INPUT_CHANGED")
         versions["profile_links"] = derived["id"]
         ensure_online(c, versions.values())
-        for item in current.values():
-            require_archive(item["retained_input_ref"])
-        evidence = str(Path(require_archive(derived["retained_input_ref"])) / "manifest.json")
+        archives = {
+            reference: require_archive(reference)
+            for reference in {item["retained_input_ref"] for item in current.values()}
+        }
+        evidence = str(Path(archives[derived["retained_input_ref"]]) / "manifest.json")
         return versions, evidence
 
     def _check_lease(self, c, run):
@@ -548,49 +613,34 @@ class ProductBoardStore:
                     ),
                     dict(code=code),
                 ).scalar_one_or_none()
+                if code in self.incremental_baselines and self.incremental_baselines[code] != old:
+                    raise ValueError("SOURCE_INPUT_CHANGED")
                 if old:
-                    fields = (
-                        ()
-                        if code == "profile_records"
-                        else ("source_shop_id", "source_product_id", "business_date")
-                        if code == "product_daily"
-                        else (
-                            "source_shop_id",
-                            "source_product_id",
-                            "period_start",
-                            "period_end",
-                            "source_granularity",
-                        )
-                    )
-                    oldrows = (
-                        c.execute(
+                    fields = IDENTITY_FIELDS[code]
+                    oldrows = self.baseline_identities.pop(code, None)
+                    if oldrows is None:
+                        # 直接接收入口没有读过已验证归档，保留基于已发布事实的旧键检查。
+                        oldrows = c.execute(
                             sa.select(t.c.source_row_key, *(t.c[k] for k in fields)).where(
                                 t.c.dataset_version_id == old
                             )
                         )
-                        .mappings()
-                        .all()
-                    )
                     newrows = {r["source_row_key"]: r for r in rows[code]}
-                    oldkeys = {
-                        r["source_row_key"]
-                        for r in oldrows
-                        if not fields or any(a <= r[fields[2]] <= b for a, b in windows(end, code))
-                    }
-                    removed = oldkeys - newrows.keys()
+                    spans = windows(end, code) if fields else ()
+                    removed = set()
+                    changed = 0
+                    for key, *old_fields in oldrows:
+                        if key in newrows:
+                            changed += any(
+                                value != newrows[key][field]
+                                for field, value in zip(fields, old_fields, strict=True)
+                            )
+                        elif not fields or any(a <= old_fields[2] <= b for a, b in spans):
+                            removed.add(key)
                     if removed and not (
                         self.reconcile_full_scope or code in self.reconcile_sources
                     ):
                         raise ValueError("SOURCE_DELETE_UNCONFIRMED")
-                    changed = (
-                        sum(
-                            r["source_row_key"] in newrows
-                            and any(r[k] != newrows[r["source_row_key"]][k] for k in fields)
-                            for r in oldrows
-                        )
-                        if fields
-                        else 0
-                    )
                     if changed and not (
                         self.reconcile_full_scope or code in self.reconcile_sources
                     ):
@@ -734,19 +784,7 @@ class ProductBoardStore:
                         c.execute(t.insert(), values[offset : offset + 1000])
             t = fact_content.read_table(c, FACT_TABLES[code])
             with c.begin():
-                # Verify the complete stored projection (not only a row count/sum).
-                actual = (
-                    [
-                        {k: r[k] for k in raw[0]}
-                        for r in c.execute(
-                            sa.select(t).where(t.c.dataset_version_id == vid).order_by(t.c.id)
-                        ).mappings()
-                    ]
-                    if raw
-                    else []
-                )
-                if sorted(fingerprint(r) for r in actual) != sorted(fingerprint(r) for r in raw):
-                    raise ValueError("STORED_PROJECTION_MISMATCH")
+                verify_stored_projection(c, t, vid, raw)
                 if code != "profile_links":
                     for start, finish in (
                         ((None, None),) if code == "profile_records" else windows(end, code)

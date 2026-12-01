@@ -4,6 +4,7 @@ import json
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 
 import sqlalchemy as sa
 
@@ -13,10 +14,11 @@ from app.modules.database_residency import ensure_online
 from app.modules.sales.source_policy import SHOPS
 
 from .source import TABLES, fingerprint, windows
-from .storage import FACT_TABLES, REVISION
+from .storage import FACT_TABLES, IDENTITY_FIELDS, REVISION
 
 # 普通接收重查最新业务日，旧日修订交给周对账；新进入的同比日期另行补读。
 LOOKBACK_DAYS = 1
+ARCHIVE_HEARTBEAT_SECONDS = 30
 DAY_FIELDS = {"product_daily": "business_date", "product_promotion": "period_start"}
 # 同一m1-board-v2-1指纹协议的三代已发布布局：原始、内容复用、窗口增量。
 # 仅接受完整的已知集合；不能以缺文件跳过校验，也不能导入执行归档代码。
@@ -27,31 +29,47 @@ PRODUCER_LAYOUTS = (
 )
 
 
-def restore_baseline(store, code, version, heartbeat=lambda: None):
-    """验证已发布归档、生成代码和指纹，仅还原原投影已有字段的SQL类型。"""
-    archive = Path(require_archive(version["retained_input_ref"]))
+def _source_manifest(reference):
+    archive = Path(require_archive(reference))
     manifest = json.loads((archive / "manifest.json").read_text())
-    path = archive / (code + ".json")
-    if path.name not in manifest["files"]:
-        raise ValueError("INCREMENTAL_BASELINE_MISMATCH")
     producer = {
         name: (archive / name).read_text() for name in manifest["files"] if name.endswith(".py")
     }
     if (
         producer.keys() not in PRODUCER_LAYOUTS
         or fingerprint(producer) != manifest.get("producer")
-        or manifest.get("producer") != version["producer_revision"]
         or manifest.get("revision") != REVISION
     ):
+        raise ValueError("INCREMENTAL_BASELINE_MISMATCH")
+    return manifest
+
+
+def restore_baseline(store, code, version, heartbeat=lambda: None, *, manifests=None):
+    """同批共用目录校验，每个原投影仍独立绑定版本、生产者、完整日期和内容指纹。"""
+    reference = version["retained_input_ref"]
+    if not reference:
+        raise ValueError("ARCHIVE_RESTORE_REQUIRED")
+    if manifests is None:
+        manifests = {}
+    if reference not in manifests:
+        manifests[reference] = _source_manifest(reference)
+    manifest = manifests[reference]
+    path = Path(reference) / (code + ".json")
+    if path.name not in manifest["files"] or manifest["producer"] != version["producer_revision"]:
         raise ValueError("INCREMENTAL_BASELINE_MISMATCH")
     end = date.fromisoformat(manifest["end"])
     if code != "profile_records" and end != version["period_end"]:
         raise ValueError("INCREMENTAL_BASELINE_SCOPE_MISMATCH")
     rows = json.loads(read_payload_text(path))
     columns = store.tables[FACT_TABLES[code]].c
+    next_heartbeat = None
     for index, row in enumerate(rows):
         if index % 1000 == 0:
-            heartbeat()
+            now = monotonic()
+            if next_heartbeat is None or now >= next_heartbeat:
+                # 本地还原按时间续 180 秒租约，行数增长不会等比例增加公网写事务。
+                heartbeat()
+                next_heartbeat = now + ARCHIVE_HEARTBEAT_SECONDS
         for name, value in row.items():
             if name not in columns:
                 raise ValueError("INCREMENTAL_BASELINE_MISMATCH")
@@ -229,7 +247,11 @@ def receive_product_board(
     for code in selected:
         if code not in heads:
             continue
-        old_end, oldrows = restore_baseline(store, code, heads[code], heartbeat)
+        old_end, oldrows = restore_baseline(
+            store, code, heads[code], heartbeat, manifests=store.baseline_manifests
+        )
+        fields = ("source_row_key", *IDENTITY_FIELDS[code])
+        store.baseline_identities[code] = [tuple(row.get(k) for k in fields) for row in oldrows]
         if code != "profile_records":
             field = DAY_FIELDS[code]
             # 归档末日是已核窗口，不是记录MAX；较慢源可以在更晚的共同窗口内为空。

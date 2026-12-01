@@ -15,6 +15,8 @@ from psycopg import sql
 from app.modules.local_storage import require_local_maintenance, verify_connection
 from migrations_v2.baseline_20261028.schema import build_metadata
 from migrations_v2.company_db_objects import (
+    AUTH_BASE_REVISION,
+    AUTH_TARGET_REVISION,
     COMPATIBLE_RUNTIME_REVISIONS,
     F01_GMV_REVISIONS,
     LOCAL_FORECAST_REVISIONS,
@@ -153,7 +155,12 @@ def validate_schema(c):
         AND d.objid=t.oid AND d.deptype='e')""")
         ).scalars()
     )
-    if actual != expected | knowledge:
+    # 认证状态不属于经营离线包；仍在下方用24/25完整目录指纹精确核对其结构。
+    auth = (
+        {"auth_login_attempts", "auth_sessions"}
+        if revision in (AUTH_BASE_REVISION, AUTH_TARGET_REVISION) else set()
+    )
+    if actual != expected | knowledge | auth:
         raise ValueError("RETENTION_SCHEMA_OBJECTS")
     inspector = sa.inspect(c)
     signature = {}

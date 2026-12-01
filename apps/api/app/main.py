@@ -23,6 +23,7 @@ from starlette.exceptions import HTTPException
 from app.api.aftersales import HistoricalReportPrewarm, prewarm_aftersales_overview
 from app.api.aftersales import router as aftersales_router
 from app.api.assistant import router as assistant_router
+from app.api.auth import router as auth_router
 from app.api.data_status import router as data_status_router
 from app.api.product_board import prewarm_products
 from app.api.product_board import router as products_router
@@ -32,6 +33,7 @@ from app.api.published_versions import router as published_versions_router
 from app.api.sales import router as sales_router
 from app.api.system import router
 from app.api.weather import router as weather_router
+from app.core.auth import authorize_request, protect_auth_access_logs
 from app.core.config import Settings
 from app.core.database_diagnostics import (
     classify_database_failure,
@@ -41,6 +43,7 @@ from app.core.database_diagnostics import (
 from app.core.overview_cache import DefaultOverviewCache, HomepagePreparation, PreparationError
 from app.db.connection import build_engine
 from app.modules.aftersales.read_cache import AftersalesCache
+from app.modules.authentication.service import AuthError
 from app.modules.product_board.repository import BoardError
 from app.modules.sales.contracts import SalesError
 
@@ -160,6 +163,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             logger.info("API 已停止")
 
     application = FastAPI(title="拼多多运营平台 API", version="0.1.0", lifespan=lifespan)
+    application.state.auth_settings = configured
+    protect_auth_access_logs()
     application.state.assistant_settings = configured
     application.state.assistant_lock = asyncio.Semaphore(configured.assistant_max_concurrent)
     application.state.assistant_agent_lock = asyncio.Lock()
@@ -208,10 +213,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request.state.database_metrics = {}
         metric_token = request_database_metrics.set(request.state.database_metrics)
         try:
-            response = await call_next(request)
+            try:
+                await to_thread.run_sync(authorize_request, request, configured)
+            except AuthError as error:
+                response = error_response(request, error.status, error.code, "请登录后继续使用")
+            else:
+                response = await call_next(request)
         finally:
             request_database_metrics.reset(metric_token)
         response.headers["X-Request-ID"] = request.state.request_id
+        if request.url.path.startswith("/api/v1/auth/") or configured.auth_mode == "feishu":
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     def error_response(request: Request, status: int, code: str, message: str):
@@ -230,6 +243,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def handle_http_error(request: Request, error: HTTPException):
         message = "接口不存在" if error.status_code == 404 else "请求无法处理"
         return error_response(request, error.status_code, "HTTP_ERROR", message)
+
+    @application.exception_handler(AuthError)
+    async def handle_auth_error(request: Request, error: AuthError):
+        return error_response(request, error.status, error.code, "登录暂不可用，请稍后重试")
 
     @application.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, error: RequestValidationError):
@@ -293,6 +310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return error_response(request, failure.status, failure.code, "经营数据暂不可用，请稍后重试")
 
     application.include_router(assistant_router)
+    application.include_router(auth_router)
     application.include_router(router)
     application.include_router(products_router)
     application.include_router(promotion_router)

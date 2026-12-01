@@ -1,8 +1,14 @@
 # 验证与交付证据
 
+[登录页五方案Playground与蓝色主题预览](validation/2026-12-01.md#login-playground)（2026-12-01，用户已选择E）。
+
 更新日期：2026-12-01。本文维护验收要求与证据入口；执行记录按日期放在 `validation/`，当前进度只见 [TODO](../TODO.md)。范围见[需求](requirements.md)，数据边界见[数据契约](data-contract.md)，调查见[来源证据](source-evidence.md)。测试、样例交付、真实接入与生产上线分别验收。
 
 ## 验证记录索引
+
+[飞书默认浅蓝图标发布、正式登录页与认证发布保护](validation/2026-12-02.md)（2026-12-02，生产切换验收进行中）。
+
+[飞书应用配置、三天平台会话及真实网页登录](validation/2026-12-01.md#feishu-login)（2026-12-01，本机；生产切换未执行）。
 
 [五页公网读取、迟到日报补查及生产验收](validation/2026-12-01.md#scoped-production)（2026-12-01）。[故障时同版对照及公网去回方向测量](source-evidence.md#public-return-20261201)。
 

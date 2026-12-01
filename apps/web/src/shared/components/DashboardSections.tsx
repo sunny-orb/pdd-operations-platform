@@ -1,6 +1,6 @@
 import { Anchor, Button, Grid, Tooltip, Typography } from "antd";
 import { MenuFoldOutlined, MenuUnfoldOutlined, UnorderedListOutlined } from "@ant-design/icons";
-import { useId, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { PanelResizer } from "./PanelResizer";
 import { useDashboardPanel, updatePanel } from "../layouts/panelLayout";
 import "./dashboard-sections.css";
@@ -16,21 +16,41 @@ export function DashboardSections({
   sections,
   children,
   header,
+  footer,
   desktopTargetOffset = 24,
 }: {
   sections: readonly DashboardSectionLink[];
   children: ReactNode;
   header?: ReactNode;
+  footer?: ReactNode;
   desktopTargetOffset?: number;
 }) {
   const screens = Grid.useBreakpoint();
   const { open, width } = useDashboardPanel("directory");
   const collapsed = !open;
   const directoryId = useId();
-  const style = { "--directory-width": `${width}px` } as CSSProperties;
+  const sidebar = useRef<HTMLElement>(null);
+  const [mobileOffset, setMobileOffset] = useState(112);
+  useEffect(() => {
+    const element = sidebar.current;
+    if (!element || screens.lg) return;
+    const measure = () => {
+      const height = element.getBoundingClientRect().height;
+      if (height > 0) setMobileOffset(Math.ceil(height) + 16);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [screens.lg]);
+  const style = {
+    "--directory-width": `${width}px`,
+    "--directory-mobile-offset": `${mobileOffset}px`,
+  } as CSSProperties;
   return (
     <div className={`dashboard-sections${collapsed ? " is-collapsed" : ""}`} style={style}>
-      <aside className="dashboard-sections-sidebar">
+      <aside ref={sidebar} className="dashboard-sections-sidebar">
         <nav className="dashboard-sections-directory" aria-label="本页目录">
           <div className="dashboard-sections-heading">
             <Button
@@ -51,7 +71,7 @@ export function DashboardSections({
               showInkInFixed
               replace
               direction={screens.lg ? "vertical" : "horizontal"}
-              targetOffset={screens.lg ? desktopTargetOffset : 112}
+              targetOffset={screens.lg ? desktopTargetOffset : mobileOffset}
               items={sections.map(({ id, title, icon }) => ({
                 key: id,
                 href: `#${id}`,
@@ -69,6 +89,7 @@ export function DashboardSections({
             />
           </div>
         </nav>
+        {footer}
       </aside>
       <PanelResizer
         panel="directory"

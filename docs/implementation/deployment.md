@@ -56,6 +56,8 @@ Web镜像自身负责响应压缩与静态资源缓存，不依赖或修改共�
 
 ## GitHub配置与待上传文件核对
 
+飞书登录单独按[登录上线方案](feishu-login.md#数据库专用设计)切换：先在停止 Worker 且无运行中任务时用同版本镜像执行 `scripts/upgrade-deployment-db.py --auth` 只读预检，获准后加 `--apply` 做23/24→25精确增量，再在API私密运行配置启用飞书模式。维护入口接受24/25但不会自动选择该升级；公司空库初始化仍固定20。认证候选、网关访问及错误日志隔离、三天会话和旧匿名实例撤流须一起验收。正式反向代理如在本项目网关之外，也须核对回调查询参数不会进入其访问/错误日志。仅发布飞书应用不等于平台登录已上线。
+
 2026-11-04已通过gh 2.103.3只读核实：当前sunny-orb为仓库管理员，私有仓库默认main；Actions开启且allowed_actions=all，默认workflow权限read。最初Secrets、Variables、Environments均0，无本项目GHCR镜像包；远端仅旧ci.yml。随后获准配置production及两个SSH Secrets，最新状态见下表。身份保存在本机keyring。
 
 | 配置                                                       | 后续需要                                                             | 当前实际状态                                                |

@@ -34,7 +34,7 @@ def setup(sales_pg, tmp_path):
             window(),
         )
     )
-    app = create_app(Settings(database_url=""))
+    app = create_app(Settings(_env_file=None, database_url=""))
     app.state.engine = sales_pg
     return TestClient(app)
 

@@ -414,3 +414,36 @@ def test_company_forecast_upgrade_preserves_existing_objects(deployed12):
             connection.exec_driver_sql("SELECT count(*) FROM public.read_forecast_sop").scalar_one()
             == 0
         )
+
+
+@pytest.mark.parametrize("start_at_24", [False, True])
+def test_company_auth_upgrade_preserves_existing_objects_and_is_repeatable(deployed12, start_at_24):
+    upgrade = load_script("auth_company_upgrade", "upgrade-deployment-db.py")
+    initializer = load_script("auth_company_initializer", "init-deployment-db.py")
+    with deployed12.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.exec_driver_sql("SET ROLE pdd_app")
+        raw = connection.connection.driver_connection
+        upgrade.upgrade(raw, apply=True)
+        upgrade.upgrade(raw, forecast=True, apply=True)
+        if start_at_24:
+            import io
+
+            from alembic import command
+            from alembic.config import Config
+
+            from migrations_v2.local import ROOT
+            output = io.StringIO()
+            config = Config(str(ROOT / "apps/api/alembic-v2.ini"), output_buffer=output)
+            command.upgrade(config, "20261128_23:20261201_24", sql=True)
+            body = upgrade.renderer.transaction_body(output.getvalue().strip())
+            raw.execute(upgrade.renderer.strip_auth_roles(body))
+        before = data_snapshot(connection)
+        assert upgrade.upgrade(raw, auth=True) == "ready"
+        assert upgrade.upgrade(raw, auth=True, apply=True) == "upgraded"
+        assert upgrade.upgrade(raw, auth=True, apply=True) == "already_upgraded"
+        assert data_snapshot(connection) == before
+        assert (
+            initializer.initialize(raw, database=deployed12.url.database, account="pdd_app")
+            == "already_initialized"
+        )
+        assert connection.exec_driver_sql("SELECT count(*) FROM auth_sessions").scalar_one() == 0

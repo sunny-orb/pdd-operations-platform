@@ -20,6 +20,8 @@ DEPLOY_OUTPUT = ROOT / "docs/database-schema/schema-songbing.sql"
 
 
 from migrations_v2.company_db_objects import (
+    AUTH_BASE_REVISION,
+    AUTH_TARGET_REVISION,
     COMPATIBLE_RUNTIME_REVISIONS,
     EXTENSION_MEMBERS,
     FORECAST_TARGET_REVISION,
@@ -48,6 +50,36 @@ REGION_GRANTS = (
 FORECAST_UPGRADE_SHA256 = (
     "0c616890d564fb403d88c11ad1efc6fb3d691a40799bb3a7c1ae3ab65bfe299a"
 )
+AUTH_UPGRADE_SHA256 = {'20261128_23': '88bb7218c1ab82eb377a24dac282cf6ffb7469d1b103f1c44a6871c263c2f078', '20261201_24': 'a8a959dc5f54fd733546a735acf98aa4e73a97f982889a963dee4ce5e62b0756'}
+
+
+def strip_auth_roles(body: str) -> str:
+    statement = "REVOKE ALL ON public.auth_login_attempts,public.auth_sessions FROM PUBLIC,pdd_ingest;"
+    if body.count(statement) != 1:
+        raise RuntimeError("DEPLOY_MIGRATION_PERMISSIONS_CHANGED")
+    grant = "GRANT SELECT,INSERT,DELETE ON public.auth_login_attempts,public.auth_sessions TO pdd_app;"
+    if body.count(grant) != 1:
+        raise RuntimeError("DEPLOY_MIGRATION_PERMISSIONS_CHANGED")
+    return body.replace(statement, statement.replace(",pdd_ingest", "")).replace(
+        grant, ""
+    )
+
+
+def render_auth_upgrade_sql(start_revision: str) -> str:
+    """23/24→25精确登录增量；单账号不引用本机角色，默认调用方仅做只读审查。"""
+    if start_revision not in (FORECAST_TARGET_REVISION, AUTH_BASE_REVISION):
+        raise RuntimeError("DEPLOY_MIGRATION_START_INVALID")
+    output = io.StringIO()
+    config = Config(str(API / "alembic-v2.ini"), output_buffer=output)
+    command.upgrade(config, f"{start_revision}:{AUTH_TARGET_REVISION}", sql=True)
+    body = transaction_body(output.getvalue().strip())
+    if hashlib.sha256(body.encode()).hexdigest() != AUTH_UPGRADE_SHA256[start_revision]:
+        raise RuntimeError("DEPLOY_MIGRATION_SQL_CHANGED")
+    if start_revision == FORECAST_TARGET_REVISION:
+        body = strip_auth_roles(body)
+    if has_local_role_dependency(body):
+        raise RuntimeError("DEPLOY_MIGRATION_PERMISSIONS_CHANGED")
+    return body
 
 
 def strip_region_grants(body: str) -> str:
@@ -266,9 +298,19 @@ def render_sql(
             )
             # 仅移除Alembic离线输出的完整单行角色GRANT；历史revision不改写。
             # 若未来授权格式变化，拒绝生成，防止静默遗漏角色依赖。
-            if target in ("head", TARGET_REVISION):
+            if target in ("head", TARGET_REVISION, FORECAST_TARGET_REVISION, AUTH_BASE_REVISION, AUTH_TARGET_REVISION):
                 body = strip_region_grants(body)
             body = re.sub(r"(?m)^GRANT [^;\n]+ TO pdd_(?:app|ingest);\n", "", body)
+            if target in (FORECAST_TARGET_REVISION, AUTH_BASE_REVISION, AUTH_TARGET_REVISION):
+                forecast_grant = (
+                    "GRANT UPDATE(revision,version_revision,state,reason,checked_at,verified_at)\n"
+                    "      ON public.forecast_sop_source TO pdd_ingest;"
+                )
+                if body.count(forecast_grant) != 1:
+                    raise RuntimeError("DEPLOY_MIGRATION_PERMISSIONS_CHANGED")
+                body = body.replace(forecast_grant, "")
+            if target in (AUTH_BASE_REVISION, AUTH_TARGET_REVISION):
+                body = strip_auth_roles(body)
             if has_local_role_dependency(body):
                 raise RuntimeError("部署授权输出变化，须先核对生成器")
             sql = (

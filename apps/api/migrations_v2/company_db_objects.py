@@ -6,14 +6,20 @@ import json
 START_REVISION = "20261104_12"
 TARGET_REVISION = "20261118_20"
 FORECAST_TARGET_REVISION = "20261128_23"
+AUTH_BASE_REVISION = "20261201_24"
+AUTH_TARGET_REVISION = "20261201_25"
 COMPATIBLE_RUNTIME_REVISIONS = (
     "20261114_18",
     "20261116_19",
     TARGET_REVISION,
     FORECAST_TARGET_REVISION,
+    AUTH_BASE_REVISION,
+    AUTH_TARGET_REVISION,
 )
 # 隔离 PG 证明的本机目录，独立于公司初始化和升级目标。
-F01_GMV_REVISIONS = ("20261127_22", FORECAST_TARGET_REVISION)
+F01_GMV_REVISIONS = (
+    "20261127_22", FORECAST_TARGET_REVISION, AUTH_BASE_REVISION, AUTH_TARGET_REVISION
+)
 LOCAL_FORECAST_REVISIONS = ("20261127_21", *F01_GMV_REVISIONS)
 UPGRADE_STARTS = (START_REVISION, "20261111_16", "20261113_17", "20261114_18", "20261116_19")
 RPA_TABLE = "aftersales_reports_rpa"
@@ -146,6 +152,30 @@ EXTENSION_MEMBERS = """WITH RECURSIVE extension_members(classid,objid,objsubid) 
   WHERE d.deptype='i'
 )
 """
+
+
+# 24真实隔离PG17生成；不包含任何经营行。
+SCHEMA_SIGNATURES[AUTH_BASE_REVISION] = {
+    "relations": "80fa793e7afb7e03f957c673dbc6775a5b3c4f1acb6088f7d5ad562c9a5baa50",
+    "columns": "1f622ddeda2629a94e8b07933546ec9d60eab1f08337b86b9de65c96c9e9afbb",
+    "constraints": "9cf6253b345f359edad60e18173934f5dd2c591e217b4e454724c494356952a5",
+    "triggers": "ee6ccdf7b90464c5bbe66b56699cbbf4b1fe562d8e7195904815be8b842010b2",
+    "internal_triggers": "62ab06789bdf30d181dac916979333cf7e6fbd0e7645ab561827068a217eab0e",
+    "functions": "6a534c475b40126adcc2cc02be212ee68f79dbb5f4b6524f312f7fc729346e12",
+    "types": "f54fdc6f06a98a4c56178afa6f2dd96f7f1df22417ce7a176307d91f59a0abcb",
+}
+
+
+# 25真实隔离PG17目录；头像只增加可空列。
+SCHEMA_SIGNATURES[AUTH_TARGET_REVISION] = {
+    "relations": "80fa793e7afb7e03f957c673dbc6775a5b3c4f1acb6088f7d5ad562c9a5baa50",
+    "columns": "6edeeca023de2092253701dc59beca232dbd2fe925ec4cc75fe092cdb622c863",
+    "constraints": "9cf6253b345f359edad60e18173934f5dd2c591e217b4e454724c494356952a5",
+    "triggers": "ee6ccdf7b90464c5bbe66b56699cbbf4b1fe562d8e7195904815be8b842010b2",
+    "internal_triggers": "62ab06789bdf30d181dac916979333cf7e6fbd0e7645ab561827068a217eab0e",
+    "functions": "6a534c475b40126adcc2cc02be212ee68f79dbb5f4b6524f312f7fc729346e12",
+    "types": "f54fdc6f06a98a4c56178afa6f2dd96f7f1df22417ce7a176307d91f59a0abcb"
+}
 
 
 def rpa_manifest(connection, *, owner="dbrole_admin"):
@@ -339,7 +369,7 @@ def application_signature(connection, *, has_rpa, expected_owner=None, forecast_
         query = query.replace(
             "c.relname,a.attnum,a.attname",
             "c.relname,CASE WHEN c.relname='shop_refund_records' AND a.attname IN "
-            "('source_reported_gmv','source_adjustment_amount') THEN "
+            "('source_reported_gmv','source_adjustment_amount') OR c.relname='auth_sessions' THEN "
             "row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum) ELSE a.attnum END,a.attname",
         )
     parameters = (has_rpa, RPA_RELATIONS)

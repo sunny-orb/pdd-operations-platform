@@ -30,6 +30,12 @@ PDD_DEV_API_TARGET=https://dashboard.example.com
 
 <a id="ai-runtime"></a>
 
+### 飞书登录
+
+配置项与唯一接口说明见[登录设计](implementation/feishu-login.md#接口与运行配置)及[无秘密样例](../apps/api/.env.example)。先应用24迁移，再在 API 私密环境配置启用 `AUTH_MODE=feishu`，重启 API；本机固定回调为 `http://127.0.0.1:5173/api/v1/auth/feishu/callback`。密钥不写入前端或提交记录。日常开发只读经营账号在24中仅增认证两表的必要写权限。
+
+登录、经营查询和助手必须指向同一 API。远程代理到飞书认证的生产 API 时，回调与 Secure Cookie 属于正式域名，不能在 HTTP 本机域名复用该会话；应使用本机 API 和已登记的本机回调联调，或在正式同源环境验证。当前已获准的匿名兼容部署仍可沿上文只运行前端方式使用；生产切换认证前重新确认同事的联调入口。
+
 ### 本机 AI 问答配置
 
 本机和生产使用 DeepSeek 官方快速模型。思考模式由各环境独立配置，默认关闭。本机试用在 `apps/api/.env` 中设置，重启 API 后从右侧助手提问。[设置定义](../apps/api/app/core/config.py) · [无密钥样例](../apps/api/.env.example)
@@ -145,6 +151,8 @@ apps/api/.venv/bin/python scripts/rebuild-product-profiles.py --publish
 来源凭据延迟读取且不写命令行。报告、评分、归档与失败恢复共用现有执行链。平台适配调用 `app.jobs.project_runtime.execute_project`，接口、整功能迁移和回退见[平台接管](implementation/sync-platform-handoff.md)。
 
 ## 检查与验证
+
+共享真实PG用例每轮先通过现行Alembic生成随机空模板，再为每条用例克隆独立随机数据库，结束后删除本轮测试库及模板；不从项目库复制经营数据。迁移专项继续实际执行升级和回退，模板只减少重复建表，不用内存库或模拟仓储替代PG行为。
 
 ```bash
 npm run check

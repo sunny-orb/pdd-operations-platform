@@ -1,6 +1,6 @@
 -- 现行v2完整空库初始化文件；由scripts/render-db-schema.py生成，请勿手改。
 -- 迁移范围：base → 20261118_20；包含Alembic版本表。
--- 迁移、冻结实现及生成器SHA-256：dc2d8d0fcbb38bba12deb18d82653158329b67e3ce561a04427ba292af21607d
+-- 迁移、冻结实现及生成器SHA-256：e97eb91ecad816a4bab8a6b86d70c1ca65493f387efb3dfe5b4474bd00a80df6
 -- 公司单账号：songbing/pdd_dashboard；应用结构须空；保留monitor及登记的扩展成员。
 -- 不创建角色、不修改数据库或monitor权限；应用对象由执行账号拥有。
 -- 使用方式和后续升级见docs/database-schema/migration-plan.md。

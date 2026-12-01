@@ -133,6 +133,89 @@ def test_prewarm_program_is_readonly_and_checks_score_compatibility():
     assert "POST" not in script and "sync-project" not in script
 
 
+@pytest.mark.parametrize("enabled,business_status", [(False, 401), (True, 200), (None, 401)])
+def test_auth_release_boundary_rejects_anonymous_or_incomplete_targets(
+    monkeypatch, enabled, business_status
+):
+    def open_request(request, timeout):
+        if request.full_url.endswith("/auth/session"):
+            body = {"data": {"enabled": enabled, "authenticated": False}}
+            response = io.BytesIO(json.dumps(body).encode())
+            response.status = 200
+            return response
+        if business_status != 200:
+            raise urllib.error.HTTPError(request.full_url, business_status, "fixture", {}, None)
+        response = io.BytesIO(b"{}")
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
+    )
+    with pytest.raises(ValueError, match="AUTH_RELEASE_BOUNDARY_FAILED"):
+        exec(module().AUTH_PROBE, {})
+
+
+def test_auth_release_boundary_requires_unknown_api_401_and_never_sends_cookie(monkeypatch):
+    seen = []
+
+    def open_request(request, timeout):
+        assert request.get_header("Cookie") is None
+        seen.append(request.full_url)
+        if request.full_url.endswith("/auth/session"):
+            response = io.BytesIO(b'{"data":{"enabled":true,"authenticated":false}}')
+            response.status = 200
+            return response
+        raise urllib.error.HTTPError(request.full_url, 401, "fixture", {}, None)
+
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_request)
+    )
+    exec(module().AUTH_PROBE, {})
+    assert len(seen) == 3 and seen[-1].endswith("/api/v1/release-unknown-route")
+
+
+@pytest.mark.parametrize("phase", ["warm", "switch", "restore"])
+def test_authenticated_deployment_refuses_legacy_target_before_switch(phase):
+    m = module()
+    runtime = m.Runtime.__new__(m.Runtime)
+    runtime.project = FakeProject()
+    runtime.project.write(".env.runtime", b"AUTH_MODE=feishu\n")
+    runtime.use = lambda _: None
+    runtime.inspect = lambda *_: {"State": {"Running": True}}
+    runtime.services = lambda _: ["a" * 64]
+    runtime.one = lambda *_: "a" * 64
+    calls = []
+
+    def docker(args):
+        calls.append(args)
+        raise subprocess.CalledProcessError(
+            1, args, stderr="ValueError: AUTH_RELEASE_BOUNDARY_FAILED"
+        )
+
+    runtime.docker = docker
+    with pytest.raises((ValueError, subprocess.CalledProcessError)):
+        if phase == "warm":
+            runtime.warm(record())
+        elif phase == "switch":
+            runtime.switch({"gateway": {}}, record())
+        else:
+            runtime.restore({"active": record(), "gateway": {}})
+    assert calls and calls[0][:2] == ["exec", "a" * 64]
+    assert "--require-feishu" in calls[0] or m.AUTH_PROBE in calls[0]
+
+
+@pytest.mark.parametrize(
+    "value", [b"AUTH_MODE='feishu'\n", b'export AUTH_MODE="feishu" # enabled\n']
+)
+def test_auth_requirement_is_read_from_trusted_runtime_file(value):
+    m = module()
+    runtime = m.Runtime.__new__(m.Runtime)
+    runtime.project = FakeProject()
+    runtime.project.write(".env.runtime", value)
+    assert runtime.requires_feishu()
+
+
 class FakeProject:
     def __init__(self):
         self.files = {}
@@ -385,6 +468,7 @@ def test_invalid_candidate_nginx_config_never_overwrites_restart_config():
     written = {"gateway/default.conf": b"known-good"}
     runtime.assets = SimpleNamespace(_write=lambda name, value: written.update({name: value}))
     runtime.use = lambda _: None
+    runtime.requires_feishu = lambda: False
     runtime.inspect = lambda *_: None
 
     def command(args):
@@ -824,7 +908,7 @@ def test_prepared_result_must_finish_within_the_page_request_budget(probe_api, m
     with pytest.raises(TimeoutError):
         exec(module().BUSINESS_PROBE, {})
     assert route in dict(probe_api.calls)
-    assert sum(k == 'published-versions' for k, _ in probe_api.calls) == 1
+    assert sum(k == "published-versions" for k, _ in probe_api.calls) == 1
 
 
 @pytest.mark.parametrize("settled", [True, False])
@@ -992,6 +1076,7 @@ def test_restore_running_previous_api_without_readiness_hook(probe_api, monkeypa
     runtime_class = module().Runtime
     runtime = runtime_class.__new__(runtime_class)
     runtime.use = lambda *_: None
+    runtime.requires_feishu = lambda: False
     runtime.services = lambda _: ["a" * 64]
     runtime.one = lambda *_: "a" * 64
     runtime.inspect = lambda *_: {"State": {"Running": True}}
@@ -1025,6 +1110,7 @@ def test_failed_business_warm_reports_safe_reason_without_raw_process_output(
     m = module()
     runtime = m.Runtime.__new__(m.Runtime)
     runtime.use = lambda _: None
+    runtime.requires_feishu = lambda: False
     runtime.inspect = lambda *_: None
 
     def fail(_):
@@ -1300,9 +1386,12 @@ def test_candidate_verifies_one_simultaneous_homepage_before_routing(probe_api, 
         route = parsed.path.removeprefix("/api/v1/")
         block = (
             route in ("sales/targets", "products/risks", "aftersales/overview")
-            or route == "promotion/diagnosis" and query.get("detail") == "alerts"
-            or route == "promotion/overview" and "detail" not in query
-            or route == "products/overview" and query["date_from"] == query["date_to"]
+            or route == "promotion/diagnosis"
+            and query.get("detail") == "alerts"
+            or route == "promotion/overview"
+            and "detail" not in query
+            or route == "products/overview"
+            and query["date_from"] == query["date_to"]
         )
         if block:
             seen.append(route)

@@ -18,6 +18,7 @@
 | 跨页筛选         | [共用能力、等级投影及联动统一建议](filter-consistency.md)（业务调整待确认实施）                                     |
 | 采集归档         | [去重、容量与离线保留](archive-retention.md)                                                                        |
 | 公司部署         | [Docker、CI/CD、单账号初始化与回退](deployment.md)                                                                  |
+| 飞书登录         | [网页登录、三天会话、认证表与受控上线](feishu-login.md)                                                             |
 | 平台迁移         | [完整执行链接管与回退](sync-platform-handoff.md)                                                                    |
 
 实施步骤描述设计形成时的任务分解，不表示全部尚未执行或已验收。修改业务规则前核对当前契约和问题台账；涉及数据库时遵守[设计流程](../database-design.md)。

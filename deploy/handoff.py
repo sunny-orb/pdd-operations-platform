@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 import uuid
@@ -14,9 +15,43 @@ WAIT_SECONDS = 120
 POLL_SECONDS = 1
 MARKER = "/.well-known/pdd-release"
 
+AUTH_BOUNDARY = r"""
+import json
+import urllib.error
+import urllib.request
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+def local_request(path, *, cookie=None, timeout=10):
+    headers = {'Cookie': cookie} if cookie else {}
+    return local_opener.open(urllib.request.Request('http://127.0.0.1:8000' + path, headers=headers), timeout=timeout)
+
+def check_auth_boundary():
+    try:
+        with local_request('/api/v1/auth/session') as response:
+            data = json.load(response).get('data', {})
+            if response.status != 200 or data.get('enabled') is not True or data.get('authenticated') is not False:
+                raise ValueError('AUTH_RELEASE_BOUNDARY_FAILED')
+        for path in ('/api/v1/published-versions', '/api/v1/release-unknown-route'):
+            try:
+                with local_request(path):
+                    raise ValueError('AUTH_RELEASE_BOUNDARY_FAILED')
+            except urllib.error.HTTPError as error:
+                if error.code != 401:
+                    raise ValueError('AUTH_RELEASE_BOUNDARY_FAILED') from None
+    except (urllib.error.URLError, ValueError, AttributeError, TypeError):
+        raise ValueError('AUTH_RELEASE_BOUNDARY_FAILED') from None
+"""
+AUTH_PROBE = AUTH_BOUNDARY + "\ncheck_auth_boundary()\nprint('AUTH_BOUNDARY_OK')\n"
+
 # 只读业务预热在候选API内执行；失败输出只含错误类别，不打印经营响应/环境。
-BUSINESS_PROBE = r"""
+BUSINESS_PROBE = AUTH_BOUNDARY + r"""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import datetime
 import json
 import re
@@ -28,12 +63,17 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 REQUEST_SECONDS = 10
+require_feishu = '--require-feishu' in sys.argv[1:]
+probe_cookie = None
+probe_engine = None
+probe_stack = ExitStack()
 
 def get(path, query=None, *, timeout=REQUEST_SECONDS):
     url = 'http://127.0.0.1:8000' + path
     if query:
         url += '?' + urllib.parse.urlencode(query)
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    transport = local_request(path + ('?' + urllib.parse.urlencode(query) if query else ''), cookie=probe_cookie, timeout=timeout) if probe_cookie else urllib.request.urlopen(url, timeout=timeout)
+    with transport as response:
         if response.status != 200:
             raise ValueError('INVALID_BUSINESS_RESPONSE')
         value = json.load(response)
@@ -47,7 +87,7 @@ def wait_prepared(deadline):
         try:
             response = get('/health/homepage-preparation', timeout=min(REQUEST_SECONDS, remaining))
         except urllib.error.HTTPError as error:
-            if error.code == 404 and sys.argv[1:] == ['--rollback']:
+            if error.code == 404 and '--rollback' in sys.argv[1:]:
                 return False
             raise
         status = response.get('status')
@@ -274,8 +314,17 @@ def check_report(query):
     )
 
 def run(preparation_deadline):
+    global probe_cookie, probe_engine
     get('/health/ready')
     prepared = wait_prepared(preparation_deadline)
+    if require_feishu and probe_cookie is None:
+        check_auth_boundary()
+        from app.core.config import Settings
+        from app.db.connection import build_engine
+        from app.modules.authentication.release_probe import release_session
+        config = Settings()
+        probe_engine = build_engine(config)
+        probe_cookie = probe_stack.enter_context(release_session(probe_engine, config))
     versions = get('/api/v1/published-versions')
     checks = []
     check_products(prepared, checks)
@@ -312,23 +361,30 @@ def run(preparation_deadline):
         return False
     return get('/health/homepage-preparation').get('status') == 'ready'
 
-preparation_deadline = time.monotonic() + 180
-for attempt in range(2):
+try:
+    preparation_deadline = time.monotonic() + 180
+    for attempt in range(2):
+        try:
+            if run(preparation_deadline):
+                break
+            if attempt:
+                raise ValueError('HOMEPAGE_PREPARATION_CHANGED')
+        except urllib.error.HTTPError as error:
+            # 已就绪的候选也可能在下一次元信息请求前遇到换版。只接纳首页明确的准备状态。
+            changed = error.code == 409
+            if error.code == 503 and error.fp is not None:
+                try:
+                    changed = json.loads(error.read(4096)).get('error', {}).get('code') == 'HOMEPAGE_PREPARING'
+                except (ValueError, AttributeError):
+                    pass
+            if not changed or attempt:
+                raise
+finally:
     try:
-        if run(preparation_deadline):
-            break
-        if attempt:
-            raise ValueError('HOMEPAGE_PREPARATION_CHANGED')
-    except urllib.error.HTTPError as error:
-        # 已就绪的候选也可能在下一次元信息请求前遇到换版。只接纳首页明确的准备状态。
-        changed = error.code == 409
-        if error.code == 503 and error.fp is not None:
-            try:
-                changed = json.loads(error.read(4096)).get('error', {}).get('code') == 'HOMEPAGE_PREPARING'
-            except (ValueError, AttributeError):
-                pass
-        if not changed or attempt:
-            raise
+        probe_stack.close()
+    finally:
+        if probe_engine is not None:
+            probe_engine.dispose()
 print('BUSINESS_PREWARM_OK')
 """
 
@@ -431,6 +487,19 @@ def nginx_config(record):
     gzip_types application/javascript application/json application/manifest+json application/xml image/svg+xml text/css text/javascript text/plain text/xml;
     location = /healthz {{ access_log off; return 200 'ok'; }}
     location = {MARKER} {{ add_header Cache-Control "no-store" always; return 200 '{commit}'; }}
+    location /api/v1/auth/ {{
+        access_log off;
+        error_log /dev/null;
+        resolver 127.0.0.11 valid=1s;
+        set $api http://{upstream}:8000;
+        proxy_pass $api;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "";
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "no-store" always;
+        add_header Referrer-Policy "no-referrer" always;
+        proxy_read_timeout 30s;
+    }}
     location /api/v1/assistant/ {{
         resolver 127.0.0.11 valid=1s;
         set $api http://{upstream}:8000;
@@ -575,6 +644,26 @@ class Runtime:
     def use(self, manifest):
         self.manifest = manifest
         self.env = self.project.docker_environment(manifest)
+
+    def requires_feishu(self):
+        """由部署端私有运行文件决定认证要求，旧容器/镜像不能自行降级该要求。"""
+        if not self.project.check_file(".env.runtime"):
+            return False
+        self.project.check_file(".env.runtime", required=True, private=True)
+        modes = []
+        for line in self.project.read(".env.runtime").decode().splitlines():
+            match = re.match(r"\s*(?:export\s+)?AUTH_MODE\s*=\s*(.*)", line)
+            if match:
+                values = shlex.split(match[1], comments=True)
+                require(len(values) == 1, "INVALID_RUNTIME_AUTH_MODE")
+                modes.extend(values)
+        require(len(modes) <= 1 and all(v in ("feishu", "gateway") for v in modes), "INVALID_RUNTIME_AUTH_MODE")
+        return modes == ["feishu"]
+
+    def check_auth(self, target):
+        if self.requires_feishu():
+            result = self.docker(["exec", target["api"], "python", "-c", AUTH_PROBE])
+            require(result.strip() == "AUTH_BOUNDARY_OK", "AUTH_RELEASE_BOUNDARY_FAILED")
 
     def services(self, service, *, all_containers=True):
         args = ["ps"] + (["-a"] if all_containers else [])
@@ -891,6 +980,8 @@ class Runtime:
         self.inspect(candidate["api"], service, candidate["manifest"]["api"])
         try:
             command = ["exec", candidate["api"], "python", "-c", BUSINESS_PROBE]
+            if self.requires_feishu():
+                command.append("--require-feishu")
             if rollback:
                 command.append("--rollback")
             result = self.docker(command)
@@ -936,6 +1027,8 @@ class Runtime:
 
     def switch(self, state, target):
         self.use(target["manifest"])
+        # 正向、回退及reverting中断续做均在任何入口修改前重新核对目标认证能力。
+        self.check_auth(target)
         gateway = state["gateway"]
         config = nginx_config(target)
         if gateway["id"]:

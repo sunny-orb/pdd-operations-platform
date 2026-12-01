@@ -6,6 +6,8 @@
   transition: grid-template-columns 240ms cubic-bezier(0.2, 0, 0, 1);
 }
 .dashboard-sections-sidebar {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   position: sticky;
   top: 0;
@@ -15,6 +17,7 @@
   border-right: 1px solid var(--ant-color-border-secondary, #e1e8f1);
 }
 .dashboard-sections-directory {
+  flex: 1;
   /* 隔离首页全局nav布局，避免窄屏将目录标题挤成竖排。 */
   display: block;
   margin-top: 0;
@@ -89,7 +92,7 @@
     padding-block: 12px;
   }
   .dashboard-sections-content section[id] {
-    scroll-margin-top: 112px;
+    scroll-margin-top: var(--directory-mobile-offset, 112px);
   }
 }
 

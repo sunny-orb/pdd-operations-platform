@@ -1,5 +1,4 @@
 import { App as AntApp, ConfigProvider } from "antd";
-import { AppstoreOutlined } from "@ant-design/icons";
 import { Link } from "react-router-dom";
 import { useEffect, type CSSProperties, type ReactNode } from "react";
 import { DashboardSections, type DashboardSectionLink } from "../components/DashboardSections";
@@ -9,6 +8,7 @@ import zhCN from "antd/locale/zh_CN";
 import { dashboardTheme } from "./dashboardTheme";
 import "./dashboard-layout.css";
 import { AssistantEntry } from "../assistant/AssistantWorkspace";
+import { AccountMenu } from "../auth/AuthBoundary";
 
 const headerHeight = 62;
 const layoutStyle = { "--dashboard-header-height": `${headerHeight}px` } as CSSProperties;
@@ -38,7 +38,8 @@ export function DashboardLayout({
   const header = (
     <header className="dashboard-topbar" aria-label="看板导航">
       <Link className="dashboard-brand" to="/" aria-label="返回运营看板中心">
-        <AppstoreOutlined aria-hidden /> <span>拼多多运营平台</span>
+        <img src="/favicon.svg" width={24} height={24} alt="" aria-hidden />
+        <span>拼多多运营平台</span>
       </Link>
       {context && <span className="dashboard-topbar-context">{context}</span>}
       <nav className="dashboard-page-tabs" aria-label="看板切换">
@@ -71,6 +72,7 @@ export function DashboardLayout({
               sections={sections}
               header={header}
               desktopTargetOffset={headerHeight + 24}
+              footer={<AccountMenu />}
             >
               {children}
             </DashboardSections>

@@ -1,6 +1,6 @@
 -- 现行v2完整空库初始化文件；由scripts/render-db-schema.py生成，请勿手改。
--- 迁移范围：base → 20261128_23；包含Alembic版本表。
--- 迁移、冻结实现及生成器SHA-256：dc2d8d0fcbb38bba12deb18d82653158329b67e3ce561a04427ba292af21607d
+-- 迁移范围：base → 20261201_25；包含Alembic版本表。
+-- 迁移、冻结实现及生成器SHA-256：e97eb91ecad816a4bab8a6b86d70c1ca65493f387efb3dfe5b4474bd00a80df6
 -- 仅用于PostgreSQL17空库；先准备pdd_app/pdd_ingest角色和目标库。
 -- 使用数据库所有者执行；不含凭据/业务数据；已有库禁止重放。
 -- 使用方式和后续升级见docs/database-schema/migration-plan.md。
@@ -5150,6 +5150,58 @@ COMMENT ON COLUMN public.read_forecast_sop.issues
       IS '当前获准读取修订的拒绝原因、章节和摘句，其他状态为空数组';
 
 UPDATE public.alembic_version_v2 SET version_num='20261128_23' WHERE public.alembic_version_v2.version_num = '20261127_22';
+
+-- Running upgrade 20261128_23 -> 20261201_24
+
+CREATE TABLE public.auth_login_attempts (
+      state_hash TEXT PRIMARY KEY CHECK (state_hash ~ '^[0-9a-f]{64}$'),
+      browser_hash TEXT NOT NULL CHECK (browser_hash ~ '^[0-9a-f]{64}$'),
+      code_verifier TEXT NOT NULL CHECK (code_verifier ~ '^[A-Za-z0-9._~-]{43,128}$'),
+      return_to TEXT NOT NULL CHECK (length(return_to) BETWEEN 1 AND 2048),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+      expires_at TIMESTAMPTZ NOT NULL CHECK (expires_at > created_at)
+    );
+    CREATE INDEX ix_auth_login_attempts_expiry ON public.auth_login_attempts(expires_at);
+    CREATE TABLE public.auth_sessions (
+      token_hash TEXT PRIMARY KEY CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+      app_id TEXT NOT NULL CHECK (btrim(app_id) <> ''),
+      tenant_key TEXT NOT NULL CHECK (btrim(tenant_key) <> ''),
+      open_id TEXT NOT NULL CHECK (btrim(open_id) <> ''),
+      display_name TEXT NOT NULL CHECK (btrim(display_name) <> ''),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+      expires_at TIMESTAMPTZ NOT NULL CHECK (expires_at > created_at)
+    );
+    CREATE INDEX ix_auth_sessions_expiry ON public.auth_sessions(expires_at);
+    REVOKE ALL ON public.auth_login_attempts,public.auth_sessions FROM PUBLIC,pdd_ingest;
+    GRANT SELECT,INSERT,DELETE ON public.auth_login_attempts,public.auth_sessions TO pdd_app;
+    COMMENT ON TABLE public.auth_login_attempts
+      IS '五分钟内一次性飞书授权尝试，浏览器绑定后原子消费';
+    COMMENT ON COLUMN public.auth_login_attempts.state_hash IS '随机授权状态SHA-256，不存明文';
+    COMMENT ON COLUMN public.auth_login_attempts.browser_hash IS 'HttpOnly浏览器绑定随机值SHA-256';
+    COMMENT ON COLUMN public.auth_login_attempts.code_verifier
+      IS '仅本次授权使用的S256 PKCE verifier';
+    COMMENT ON COLUMN public.auth_login_attempts.return_to IS '校验后的站内返回路径及筛选参数';
+    COMMENT ON COLUMN public.auth_login_attempts.created_at IS '授权尝试创建时刻';
+    COMMENT ON COLUMN public.auth_login_attempts.expires_at IS '授权尝试失效时刻';
+    COMMENT ON TABLE public.auth_sessions IS '平台可撤销浏览器会话，不保存飞书访问令牌';
+    COMMENT ON COLUMN public.auth_sessions.token_hash IS '256位随机会话令牌SHA-256，不存明文';
+    COMMENT ON COLUMN public.auth_sessions.app_id IS '颁发会话的飞书应用ID';
+    COMMENT ON COLUMN public.auth_sessions.tenant_key IS '飞书验证返回的企业身份';
+    COMMENT ON COLUMN public.auth_sessions.open_id IS '该应用内用户身份，与企业及应用共同校验';
+    COMMENT ON COLUMN public.auth_sessions.display_name
+      IS '登录当时飞书姓名展示快照，不用作认证凭据';
+    COMMENT ON COLUMN public.auth_sessions.created_at IS '会话创建时刻';
+    COMMENT ON COLUMN public.auth_sessions.expires_at IS '固定失效时刻，不滑动续期';;
+
+UPDATE public.alembic_version_v2 SET version_num='20261201_24' WHERE public.alembic_version_v2.version_num = '20261128_23';
+
+-- Running upgrade 20261201_24 -> 20261201_25
+
+ALTER TABLE public.auth_sessions ADD COLUMN avatar_url TEXT;
+    COMMENT ON COLUMN public.auth_sessions.avatar_url
+      IS '登录当时飞书头像HTTPS地址，可空，不用作认证凭据';;
+
+UPDATE public.alembic_version_v2 SET version_num='20261201_25' WHERE public.alembic_version_v2.version_num = '20261201_24';
 
 DO $permissions$ BEGIN
   EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());

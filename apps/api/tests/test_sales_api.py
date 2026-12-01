@@ -44,7 +44,7 @@ def test_query_contract_weighted_ratios_zero_and_version_conflict(sales_pg, tmp_
     published = ShopDailyStore(sales_pg, archive_root=tmp_path, approved=window).publish_candidate(
         normalize_shop_daily(rows, window)
     )
-    app = create_app(Settings(database_url=""))
+    app = create_app(Settings(_env_file=None, database_url=""))
     app.state.engine = sales_pg
     client = TestClient(app)
     filters = client.get("/api/v1/sales/filters")
@@ -105,7 +105,7 @@ def test_query_contract_weighted_ratios_zero_and_version_conflict(sales_pg, tmp_
 
 
 def test_no_connection_returns_explicit_service_unavailable():
-    client = TestClient(create_app(Settings(database_url="")))
+    client = TestClient(create_app(Settings(_env_file=None, database_url="")))
     result = client.get("/api/v1/sales/filters")
     assert result.status_code == 503
     assert result.json()["error"]["code"] == "DATABASE_UNAVAILABLE"
@@ -122,7 +122,7 @@ def test_stale_publication_keeps_current_calendar_and_exposes_missing_days(
     ShopDailyStore(sales_pg, archive_root=tmp_path, approved=window).publish_candidate(
         normalize_shop_daily([raw_row()], window)
     )
-    app = create_app(Settings(database_url=""))
+    app = create_app(Settings(_env_file=None, database_url=""))
     app.state.engine = sales_pg
     client = TestClient(app)
     filters = client.get("/api/v1/sales/filters").json()

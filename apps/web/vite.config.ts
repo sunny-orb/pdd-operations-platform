@@ -45,8 +45,7 @@ export default defineConfig((env) => ({
   },
   server: {
     proxy: {
-      // 看板代理远程查询时，问答仍使用本机 API 的百炼配置。
-      "/api/v1/assistant/": localApiTarget,
+      // 登录、经营查询和助手共用同一API，避免会话与CSRF跨后端混用。
       "/api": resolveApiProxy(env),
       "/health": localApiTarget,
     },

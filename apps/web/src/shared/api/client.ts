@@ -1,3 +1,5 @@
+import { apiFetch } from "./auth";
+
 /** API错误只暴露稳定编码和面向使用者的提示，不透传服务内部详情。 */
 export class ApiError extends Error {
   constructor(
@@ -79,7 +81,7 @@ export async function getJson(path: string, signal?: AbortSignal): Promise<unkno
     10_000,
   );
   try {
-    const response = await fetch(path, {
+    const response = await apiFetch(path, {
       signal: controller.signal,
       headers: { Accept: "application/json" },
       cache: "no-store",

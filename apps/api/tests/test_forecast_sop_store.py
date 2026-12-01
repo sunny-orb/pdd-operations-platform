@@ -541,6 +541,9 @@ def test_revision_23_preserves_legacy_rows_acl_and_blocks_unsafe_downgrade(sales
     old = install_legacy_revision(sales_pg, source)
     config = Config(str(ROOT / "apps/api/alembic-v2.ini"))
     with sales_pg.begin() as c:
+        # 本测试验证22↔23；未来head的独立扩展不应改变其起始版本。
+        config.attributes.update(connection=c, v2_expected_database=sales_pg.url.database)
+        command.downgrade(config, "20261128_23")
         assert c.scalar(text("SELECT version_num FROM public.alembic_version_v2")) == "20261128_23"
 
         config.attributes.update(connection=c, v2_expected_database=sales_pg.url.database)

@@ -1,3 +1,4 @@
+import { apiFetch } from "../api/auth";
 import {
   createContext,
   useCallback,
@@ -179,7 +180,7 @@ export function AssistantWorkspace({ children }: { children: ReactNode }) {
     const controller = new AbortController();
     async function checkAvailability() {
       try {
-        const response = await fetch("/api/v1/assistant/models", { signal: controller.signal });
+        const response = await apiFetch("/api/v1/assistant/models", { signal: controller.signal });
         if (!response.ok) return;
         const data = await response.json();
         if (!controller.signal.aborted && Array.isArray(data.models)) {
@@ -231,7 +232,7 @@ export function AssistantWorkspace({ children }: { children: ReactNode }) {
     active.current = null;
     request.controller.abort();
     // 显式结束指定生成，跨代理也能取消，迟到的停止请求不影响下一问。
-    void fetch("/api/v1/assistant/stop", {
+    void apiFetch("/api/v1/assistant/stop", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ generation: request.generation }),
@@ -272,7 +273,7 @@ export function AssistantWorkspace({ children }: { children: ReactNode }) {
       });
     };
     try {
-      const response = await fetch("/api/v1/assistant/chat", {
+      const response = await apiFetch("/api/v1/assistant/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
         signal: controller.signal,

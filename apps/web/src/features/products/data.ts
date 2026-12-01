@@ -10,6 +10,7 @@ import { defaultProductPeriod } from "../../shared/products/period";
 import { ApiError, get, params } from "./api";
 import { catalog, meta } from "./contracts";
 import { catalogOptions } from "./catalog";
+import { readProductResource } from "./requestQueue";
 import { patchScope, readScope, scopeError, type Scope, type ScopeName } from "./scope";
 
 export function useProducts() {
@@ -87,13 +88,16 @@ export function useResource<T>(
   scope: Scope,
   state: ProductsState,
 ) {
+  const client = useQueryClient();
   const invalid = scopeError(scope, state.metadata.data?.date_from, state.metadata.data?.date_to);
   const query = useQuery({
     queryKey: ["m1", path, state.version, scope],
     enabled: !!state.version && !invalid,
     queryFn: ({ signal }) => {
       if (invalid) throw new ApiError(422, invalid);
-      return get(path, schema, params(scope, state.version), signal);
+      return readProductResource(client, path, signal, () =>
+        get(path, schema, params(scope, state.version), signal),
+      );
     },
     retry: (count, error: Error) => shouldRetryRequest(count, error),
     retryDelay: (attempt) => (attempt + 1) * 1000,
@@ -123,6 +127,7 @@ export function useResource<T>(
 }
 /** 每个版本/日期仅取一次轻量目录；维度与搜索即时计算，不读取经营快照。 */
 export function useOptions(scope: Scope, state: ProductsState, needle: string, name: ScopeName) {
+  const client = useQueryClient();
   const directory = name === "score" ? "score" : "main";
   const invalid = scopeError(scope, state.metadata.data?.date_from, state.metadata.data?.date_to);
   const query = useQuery({
@@ -130,16 +135,18 @@ export function useOptions(scope: Scope, state: ProductsState, needle: string, n
     enabled: !!state.version && !invalid,
     queryFn: ({ signal }) => {
       if (invalid) throw new ApiError(422, invalid);
-      return get(
-        "catalog",
-        catalog,
-        new URLSearchParams({
-          date_from: scope.from,
-          date_to: scope.to,
-          data_version: state.version,
-          scope: directory,
-        }),
-        signal,
+      return readProductResource(client, "catalog:" + directory, signal, () =>
+        get(
+          "catalog",
+          catalog,
+          new URLSearchParams({
+            date_from: scope.from,
+            date_to: scope.to,
+            data_version: state.version,
+            scope: directory,
+          }),
+          signal,
+        ),
       );
     },
     // 发布版本不变时目录不会变；新版本进入独立缓存键。

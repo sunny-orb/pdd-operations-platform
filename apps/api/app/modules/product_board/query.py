@@ -156,6 +156,13 @@ def new_product_catalog(repo, rows, profiles):
     return {lid: item for lid, item in info.items() if item["level"] == "新品"}, groups
 
 
+def listing_directory(repo, start, end, new_only):
+    """期间内的身份与资料共识；明细须单独保留资料名称以回退到本行的原始名称。"""
+    rows, profiles = repo.identity_rows(start, end), repo.profiles()
+    info, _ = new_product_catalog(repo, rows, profiles) if new_only else labels(rows, profiles)
+    return [(item, profiles.get(lid, {}).get("product_name")) for lid, item in info.items()]
+
+
 def scope(repo, q, *, with_members=False, read_rows=None):
     q.validate(repo)
     rows = (read_rows or repo.rows)(repo.start, repo.end)
@@ -742,14 +749,14 @@ def overview(repo, q, *, listing_ids=None, risk_top=None, selected_ids=None):
     )
 
 
-def score_cards(repo, q, listing_id=None):
+def score_cards(repo, q, listing_id=None, *, directory=None):
     from app.modules.product_scoring.query import published_scores
 
     published, computation_status = published_scores(repo)
     q.validate(repo)
-    catalog, _ = new_product_catalog(
-        repo, repo.identity_rows(repo.start, repo.end), repo.profiles()
-    )
+    if directory is None:
+        directory = listing_directory(repo, repo.start, repo.end, True)
+    catalog = {item["listing_id"]: item for item, _ in directory}
     info = {lid: item for lid, item in catalog.items() if matches(item, q)}
     end = repo.end
     start = end - timedelta(days=6)
@@ -885,11 +892,11 @@ def score_cards(repo, q, listing_id=None):
     )
 
 
-def days(repo, q):
+def days(repo, q, *, directory=None):
     q.validate(repo)
-    profiles = repo.profiles()
-    info, _ = labels(repo.identity_rows(q.start, q.end), profiles)
-    info = {lid: item for lid, item in info.items() if matches(item, q)}
+    if directory is None:
+        directory = listing_directory(repo, q.start, q.end, False)
+    info = {item["listing_id"]: (item, name) for item, name in directory if matches(item, q)}
     rows, count = repo.page_rows(q.start, q.end, list(info), q.page, q.size)
     older = repo.rows_at(
         [
@@ -901,14 +908,13 @@ def days(repo, q):
     old = {(r["listing_id"], r["business_date"]): r for r in older}
     items = []
     for r in rows:
-        item = info[r["listing_id"]]
+        item, profile_name = info[r["listing_id"]]
         p = old.get((r["listing_id"], previous_year(r["business_date"])))
         items.append(
             dict(
                 item,
                 date=r["business_date"],
-                product_name=profiles.get(r["listing_id"], {}).get("product_name")
-                or r["source_product_name"],
+                product_name=profile_name or r["source_product_name"],
                 visitors=None if r["visitors"] is None else str(r["visitors"]),
                 revenue=r["product_revenue"],
                 conversion=divide(r["buyers"], r["visitors"]),
@@ -920,12 +926,12 @@ def days(repo, q):
     )
 
 
-def catalog(repo, q, new_only=False):
+def catalog(repo, q, new_only=False, *, directory=None):
     """所选期间的完整轻量目录；不读取经营度量，筛选联动不再反复取数。"""
     q.validate(repo)
-    rows, profiles = repo.identity_rows(q.start, q.end), repo.profiles()
-    info, _ = new_product_catalog(repo, rows, profiles) if new_only else labels(rows, profiles)
-    values = sorted(info.values(), key=lambda r: (r["shop_id"], r["product_id"]))
+    if directory is None:
+        directory = listing_directory(repo, q.start, q.end, new_only)
+    values = sorted((item for item, _ in directory), key=lambda r: (r["shop_id"], r["product_id"]))
     return dict(
         shops=[
             dict(value=key, label=name)

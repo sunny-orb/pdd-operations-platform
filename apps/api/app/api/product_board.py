@@ -1,5 +1,7 @@
 """M1只读协议；GET不触发上游访问或任务。"""
 
+import json
+from contextlib import contextmanager
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
@@ -25,6 +27,7 @@ from app.modules.product_board.query import (
     days,
     dimension_selection,
     filtered_overview,
+    listing_directory,
     options,
     overview,
     risk_feed,
@@ -83,6 +86,33 @@ def default_overview_query(repo):
 
 def daily_overview_query(repo):
     return BoardQuery(repo.end, repo.end)
+
+
+@contextmanager
+def directory_snapshot(state, version, q, *, new_only=False, score_cards_window=False):
+    """默认日期的目录与明细/评分复用相同投影；同版冷读在归还连接后等待。"""
+    cache = state.product_directory_cache
+    with snapshot(state.engine, version) as repo:
+        q.validate(repo)
+        start, end = (repo.start, repo.end) if score_cards_window else (q.start, q.end)
+        default_start = repo.start if new_only else default_overview_query(repo).start
+        if (start, end) != (default_start, repo.end):
+            yield repo, None
+            return
+        key = (version, start, end, new_only)
+        payload = cache.get(key)
+        if payload is not None:
+            yield repo, json.loads(payload)
+            return
+
+    def compute():
+        with snapshot(state.engine, version) as repo:
+            items = listing_directory(repo, start, end, new_only)
+        return json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode()
+
+    payload = cache.get_or_compute(key, compute)
+    with snapshot(state.engine, version) as repo:
+        yield repo, json.loads(payload)
 
 
 def cached_overview(
@@ -191,10 +221,12 @@ def get_catalog(
     data_version: str = Query(min_length=1, max_length=100),
     scope: Literal["main", "score", "detail"] = "main",
 ):
-    with snapshot(request.app.state.engine, data_version) as repo:
-        return response(
-            request, catalog(repo, BoardQuery(date_from, date_to), scope == "score"), repo
-        )
+    q = BoardQuery(date_from, date_to)
+    with directory_snapshot(request.app.state, data_version, q, new_only=scope == "score") as (
+        repo,
+        directory,
+    ):
+        return response(request, catalog(repo, q, scope == "score", directory=directory), repo)
 
 
 @router.get("/scores", response_model=Envelope[ScoresData])
@@ -203,8 +235,10 @@ def get_scores(
     q: Annotated[BoardQuery, Depends(query)],
     data_version: str = Query(min_length=1, max_length=100),
 ):
-    with snapshot(request.app.state.engine, data_version) as repo:
-        return response(request, score_cards(repo, q), repo)
+    with directory_snapshot(
+        request.app.state, data_version, q, new_only=True, score_cards_window=True
+    ) as (repo, directory):
+        return response(request, score_cards(repo, q, directory=directory), repo)
 
 
 @router.get("/scores/{listing_id}", response_model=Envelope[ScoreDetail | None])
@@ -222,5 +256,5 @@ def get_days(
     q: Annotated[BoardQuery, Depends(query)],
     data_version: str = Query(min_length=1, max_length=100),
 ):
-    with snapshot(request.app.state.engine, data_version) as repo:
-        return response(request, days(repo, q), repo)
+    with directory_snapshot(request.app.state, data_version, q) as (repo, directory):
+        return response(request, days(repo, q, directory=directory), repo)

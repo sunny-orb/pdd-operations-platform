@@ -13,10 +13,51 @@ vi.mock("../../shared/api/usePublishedDomainRefresh", () => ({
 import { z } from "zod";
 import { useOptions, useProducts, useResource, type ProductsState } from "./data";
 import { readScope } from "./scope";
+import { readProductResource } from "./requestQueue";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it("切换日期撤销排队读取，首屏请求失败后其余区块继续独立加载", async () => {
+  const client = new QueryClient();
+  const signal = new AbortController().signal;
+  const stale = new AbortController();
+  const readStale = vi.fn(async () => "old");
+  const readNext = vi.fn(async () => "current");
+  let failOverview!: (error: Error) => void;
+  let finishCatalog!: () => void;
+  const overview = readProductResource(
+    client,
+    "overview",
+    signal,
+    () =>
+      new Promise<void>((_, reject) => {
+        failOverview = reject;
+      }),
+  );
+  const catalog = readProductResource(
+    client,
+    "catalog:main",
+    signal,
+    () =>
+      new Promise<void>((resolve) => {
+        finishCatalog = resolve;
+      }),
+  );
+  const outdated = readProductResource(client, "days", stale.signal, readStale);
+  const next = readProductResource(client, "scores", signal, readNext);
+  await waitFor(() => expect(failOverview).toBeTypeOf("function"));
+  stale.abort();
+  await expect(outdated).rejects.toHaveProperty("name", "AbortError");
+  expect(readStale).not.toHaveBeenCalled();
+  expect(readNext).not.toHaveBeenCalled();
+  failOverview(new Error("busy"));
+  await expect(overview).rejects.toThrow("busy");
+  await expect(next).resolves.toBe("current");
+  finishCatalog();
+  await catalog;
 });
 
 it.each(["main_from", "main_to", "detail_from", "detail_to"])(

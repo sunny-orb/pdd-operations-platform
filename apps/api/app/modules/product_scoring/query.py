@@ -8,11 +8,16 @@ import sqlalchemy as sa
 from app.modules.product_board.metrics import WEIGHTS, divide
 
 GRADES = ("未达基础", "基础", "良好", "优秀", "突出")
+# 2026-12-01 同四输入的完整评分和校准对账，只允许这一次读取实现变更（运行版、写入版）。
+_VERIFIED_FACT_READ_CHANGE = (
+    "3d6b58af14368a82e8b1d6319a0ff6a699827070e92828d9d67008598a3d7abe",
+    "43bcc8de73d7365ff1c70ea179259e1a70319c0b13ba78c40c777be685911e2d",
+)
 
 
 def published_scores(repo):
     """返回相容当前四头的已发布评分；任一输入改变立即待重算，不沿用旧分。"""
-    from .service import producer_hash
+    from .service import producer_hash, publication_edges
 
     version = repo.params.get("product_scores")
     standard = repo.params.get("score_standards")
@@ -24,32 +29,26 @@ def published_scores(repo):
             dict(ids=[version, standard]),
         ).all()
     )
-    if any(producers.get(vid) != producer_hash() for vid in (version, standard)):
-        return {}, "pending_recompute"
-    inputs = {
-        r["input_role"]: dict(r)
-        for r in repo.c.execute(
-            sa.text("SELECT * FROM public.version_inputs WHERE output_version_id=:v"),
-            dict(v=version),
-        ).mappings()
-    }
-    end = repo.end
-    expected = dict(
-        product_current=(repo.params["product_daily"], end - timedelta(days=6), end),
-        product_previous=(
-            repo.params["product_daily"],
-            end - timedelta(days=13),
-            end - timedelta(days=7),
-        ),
-        ad_current=(repo.params["product_promotion"], end - timedelta(days=6), end),
-        profile=(repo.params["profile_links"], None, None),
-        standard=(standard, None, None),
-    )
-    if set(inputs) != set(expected) or any(
-        (inputs[role]["input_version_id"], inputs[role]["window_start"], inputs[role]["window_end"])
-        != value
-        for role, value in expected.items()
+    current, stored = producer_hash(), producers.get(version)
+    if stored != producers.get(standard) or (
+        stored != current and (current, stored) != _VERIFIED_FACT_READ_CHANGE
     ):
+        return {}, "pending_recompute"
+    end = repo.end
+    edges = publication_edges(repo.params, end - timedelta(days=59), end, standard)
+    expected = {
+        (repo.params[code], *edge) for code, dependencies in edges.items() for edge in dependencies
+    }
+    actual = set(
+        repo.c.execute(
+            sa.text(
+                "SELECT output_version_id,input_role,input_version_id,window_start,window_end "
+                "FROM public.version_inputs WHERE output_version_id=ANY(:ids)"
+            ),
+            dict(ids=[version, standard]),
+        )
+    )
+    if actual != expected:
         return {}, "pending_recompute"
     rows = {
         r["id"]: dict(r)

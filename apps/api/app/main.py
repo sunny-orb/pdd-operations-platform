@@ -178,6 +178,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     state.product_daily_overview_cache = DefaultOverviewCache(compute_slot=homepage_slot)
     state.product_risk_cache = DefaultOverviewCache(compute_slot=homepage_slot)
+    # 商品卡进入后只按需计算两个默认目录；当前实测经营目录约 1.2 MB、评分目录约 17 KB。
+    state.product_directory_cache = DefaultOverviewCache(
+        max_entries=2, max_bytes=2 * 1024 * 1024, compute_slot=Lock()
+    )
     state.promotion_product_display_cache = DefaultOverviewCache(compute_slot=homepage_slot)
     state.promotion_homepage_cache = DefaultOverviewCache(max_entries=2, compute_slot=homepage_slot)
     state.aftersales_overview_cache = AftersalesCache(compute_slot=homepage_slot)

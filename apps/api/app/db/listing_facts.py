@@ -16,13 +16,17 @@ _IDENTITY = (
 _DATE_ORIGIN = date(2000, 1, 1)
 
 
-def grouped_listing_facts(connection, *, table, day, day_key, measures, order, where, params):
-    """按完整身份传输PG类型数组，按原查询顺序还原日期、数值和NULL。
+def grouped_listing_facts(
+    connection, *, table, day, day_key, measures, order, where, params, identity_fields=_IDENTITY
+):
+    """按调用者需要的身份列传输PG类型数组，按原查询顺序还原日期、数值和NULL。
 
     表、列、排序与谓词由仓储固定，版本、窗口与筛选值使用绑定参数。
-    名称修订分别成组，同身份同日的多条记录也各自占一个位置。
+    默认分开名称修订，同身份同日的多条来源记录始终各自占一个位置。
     """
-    identity = ",".join(_IDENTITY)
+    if "listing_id" not in identity_fields or not set(identity_fields).issubset(_IDENTITY):
+        raise ValueError("INVALID_LISTING_IDENTITY_FIELDS")
+    identity = ",".join(identity_fields)
     arrays = ",".join(f"array_agg({key} ORDER BY position) AS {key}" for key in measures)
     statement = sa.text(
         f"SELECT {identity},array_agg(position ORDER BY position) AS positions,"
@@ -33,7 +37,7 @@ def grouped_listing_facts(connection, *, table, day, day_key, measures, order, w
     )
     rows = []
     for group in fact_mappings(connection, statement, dict(params, date_origin=_DATE_ORIGIN)):
-        common = {key: group[key] for key in _IDENTITY}
+        common = {key: group[key] for key in identity_fields}
         columns = [group[key] for key in measures]
         for position, day_offset, *values in zip(
             group["positions"], group["days"], *columns, strict=True

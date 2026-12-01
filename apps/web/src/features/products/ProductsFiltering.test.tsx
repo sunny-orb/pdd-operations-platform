@@ -105,7 +105,7 @@ function boardData(amount: string, count: string): Board {
   };
 }
 
-function setup() {
+function setup(entry = "/") {
   const pending: {
     params: URLSearchParams;
     signal?: AbortSignal;
@@ -173,7 +173,7 @@ function setup() {
   );
   render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[entry]}>
         <ProductsPage />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -349,4 +349,149 @@ it.each(["focus", "arrow"])("请求中通过%s离开筛选或滚动页面后不�
   await respond(1, boardData("200", "1"));
   await waitFor(() => expect(amount()).toBe("¥200"));
   expect(window.scrollBy).not.toHaveBeenCalled();
+});
+
+it("从中心商品卡进入风险清单时先取总览，并保留两种日期目录及所有独立区块", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  clients.push(client);
+  client.setQueryData(["m1", "meta"], {
+    data_version: "nav",
+    date_from: "2026-09-03",
+    date_to: "2026-11-01",
+    latest_attempt: { status: "succeeded" },
+    sources: [],
+  });
+  const requests: { path: string; query: URLSearchParams; finish: () => void }[] = [];
+  let active = 0;
+  let peak = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => {
+      const parsed = new URL(url, "http://localhost");
+      if (!parsed.pathname.includes("/products/"))
+        return Promise.resolve(new Response("", { status: 422 }));
+      const path = parsed.pathname.split("/").at(-1)!;
+      active++;
+      peak = Math.max(peak, active);
+      return new Promise<Response>((resolve) =>
+        requests.push({
+          path,
+          query: parsed.searchParams,
+          finish: () => {
+            active--;
+            resolve(
+              path === "overview"
+                ? new Response(
+                    JSON.stringify({
+                      data: boardData("123", "2"),
+                      meta: { data_version: "nav", request_id: "r" },
+                    }),
+                  )
+                : new Response(JSON.stringify({ error: { code: "INVALID_SCOPE" } }), {
+                    status: 422,
+                  }),
+            );
+          },
+        }),
+      );
+    }),
+  );
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/products?main_from=2026-10-02&main_to=2026-11-01#risk"]}>
+        <ProductsPage />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(2));
+  expect(requests[0].path).toBe("overview");
+  const scrollToRisk = vi.fn();
+  document.getElementById("risk")!.scrollIntoView = scrollToRisk;
+  for (let i = 0; i < 5; i++) {
+    await waitFor(() => expect(requests.length).toBeGreaterThan(i));
+    await act(async () => requests[i].finish());
+  }
+  expect(peak).toBeLessThanOrEqual(2);
+  expect(requests.map((r) => r.path).sort()).toEqual([
+    "catalog",
+    "catalog",
+    "days",
+    "overview",
+    "scores",
+  ]);
+  expect(
+    requests
+      .filter((r) => r.path === "catalog")
+      .map((r) => [r.query.get("scope"), r.query.get("date_from")])
+      .sort(),
+  ).toEqual([
+    ["main", "2026-10-02"],
+    ["score", "2026-09-03"],
+  ]);
+  expect(requests.every((r) => r.query.get("data_version") === "nav")).toBe(true);
+  await waitFor(() => expect(amount()).toBe("¥123"));
+  expect(scrollToRisk).toHaveBeenCalledTimes(1);
+  expect(scrollToRisk).toHaveBeenCalledWith({ block: "start", behavior: "instant" });
+  expect(
+    within(document.getElementById("product-days")!).getAllByRole("button", { name: /重\s*试/ })
+      .length,
+  ).toBeGreaterThan(0);
+});
+
+it("从商品卡进入后先自行滚动，只更新后到的风险，不把视口拉回", async () => {
+  const { pending, respond } = setup("/products?main_from=2026-10-02&main_to=2026-11-01#risk");
+  await waitFor(() => expect(pending.length).toBe(1));
+  const scrollToRisk = vi.fn();
+  document.getElementById("risk")!.scrollIntoView = scrollToRisk;
+  fireEvent.wheel(window, { deltaY: 200 });
+  await respond(0, boardData("80", "1"));
+  await waitFor(() => expect(amount()).toBe("¥80"));
+  expect(scrollToRisk).not.toHaveBeenCalled();
+});
+
+it("商品卡所需总览最终失败时保留错误与重试，不定位到尚无结果的风险区", async () => {
+  const { pending, respond } = setup("/products?main_from=2026-10-02&main_to=2026-11-01#risk");
+  await waitFor(() => expect(pending.length).toBe(1));
+  const scrollToRisk = vi.fn();
+  document.getElementById("risk")!.scrollIntoView = scrollToRisk;
+  await respond(0);
+  expect(
+    await within(document.getElementById("overview")!).findByRole("button", { name: /重\s*试/ }),
+  ).toBeTruthy();
+  expect(scrollToRisk).not.toHaveBeenCalled();
+});
+
+it("短桌面评分晚到推出风险标题时才校正位置，用户滚动立即结束校正", async () => {
+  let resized: (() => void) | undefined;
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private notify: () => void) {}
+      observe(target: Element) {
+        if (target.id === "product-scores") resized = this.notify;
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  const { pending, respond } = setup("/products?main_from=2026-10-02&main_to=2026-11-01#risk");
+  await waitFor(() => expect(pending).toHaveLength(1));
+  const align = vi.fn();
+  document.getElementById("risk")!.scrollIntoView = align;
+  await respond(0, boardData("90", "1"));
+  await waitFor(() => expect(align).toHaveBeenCalledTimes(1));
+  const heading = document.getElementById("risk-title")!;
+  const rect = heading.getBoundingClientRect();
+  resized!();
+  expect(align).toHaveBeenCalledTimes(1);
+  vi.spyOn(heading, "getBoundingClientRect").mockReturnValue({
+    ...rect,
+    top: window.innerHeight + 17,
+    bottom: window.innerHeight + 45,
+  });
+  resized!();
+  expect(align).toHaveBeenCalledTimes(2);
+  fireEvent.wheel(window, { deltaY: 500 });
+  resized!();
+  expect(align).toHaveBeenCalledTimes(2);
 });

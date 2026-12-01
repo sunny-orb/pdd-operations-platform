@@ -13,7 +13,14 @@ from app.modules.archive_store import require_archive, write_archive
 from app.modules.database_residency import ensure_online
 from app.modules.product_board.repository import CODES, snapshot
 
-from .service import METRIC_CODES, build_bundle, digest, producer_hash, validate_bundle
+from .service import (
+    METRIC_CODES,
+    build_bundle,
+    digest,
+    producer_hash,
+    publication_edges,
+    validate_bundle,
+)
 
 REF = "docs/m1-model-reuse.md#本次接入v2的最小设计"
 
@@ -101,30 +108,6 @@ def _publication_fingerprints(bundle):
     return dict(score_standards=standard, product_scores=score)
 
 
-def _publication_edges(bundle, standard):
-    """固定两类输出的输入角色及窗口，封版和复用均核对完整依赖。"""
-    start, end, inputs = bundle["start"], bundle["end"], bundle["inputs"]
-    return dict(
-        score_standards=[
-            ("product_history", inputs["product_daily"], start, end - timedelta(days=14)),
-            ("ad_current", inputs["product_promotion"], start, end - timedelta(days=14)),
-            ("profile", inputs["profile_links"], None, None),
-        ],
-        product_scores=[
-            ("product_current", inputs["product_daily"], end - timedelta(days=6), end),
-            (
-                "product_previous",
-                inputs["product_daily"],
-                end - timedelta(days=13),
-                end - timedelta(days=7),
-            ),
-            ("ad_current", inputs["product_promotion"], end - timedelta(days=6), end),
-            ("profile", inputs["profile_links"], None, None),
-            ("standard", standard, None, None),
-        ],
-    )
-
-
 def _reusable_evidence(c, tables, bundle):
     """仅完整相容的已发布输出对复用归档；部分输出仍走发布，缺档一律拒绝。"""
     fingerprints = _publication_fingerprints(bundle)
@@ -141,7 +124,9 @@ def _reusable_evidence(c, tables, bundle):
         if not row["retained_input_ref"]:
             raise ValueError("ARCHIVE_RESTORE_REQUIRED")
         require_archive(row["retained_input_ref"])
-    edges = _publication_edges(bundle, versions["score_standards"])
+    edges = publication_edges(
+        bundle["inputs"], bundle["start"], bundle["end"], versions["score_standards"]
+    )
     complete = True
     for code, vid in versions.items():
         row = records.get(vid)
@@ -201,7 +186,7 @@ def _persist(c, t, b, evidence):
         c, t, "score_standards", standard_fp, b["producer"], evidence
     )
     end, start = b["end"], b["start"]
-    edges = _publication_edges(b, standard_version)
+    edges = publication_edges(b["inputs"], b["start"], b["end"], standard_version)
     if new_standard:
         for row in b["scores"]:
             sid = identity(standard_version, row["listing_id"])

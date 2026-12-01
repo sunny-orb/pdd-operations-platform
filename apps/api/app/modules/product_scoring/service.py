@@ -5,6 +5,8 @@ import json
 from datetime import timedelta
 from pathlib import Path
 
+from app.db import listing_facts
+
 from .features import observations
 from .model import FEATURES, build_calibration, score_observation
 from .rules import parameters
@@ -38,11 +40,41 @@ def digest(value):
 
 
 def producer_hash():
-    return digest(
-        {
-            name: Path(__file__).with_name(name).read_text()
-            for name in ("model.py", "features.py", "service.py", "rules.py", "publisher.py")
-        }
+    sources = {
+        name: Path(__file__).with_name(name).read_text()
+        for name in ("model.py", "features.py", "service.py", "rules.py", "publisher.py")
+    }
+    sources["db/listing_facts.py"] = Path(listing_facts.__file__).read_text()
+    return digest(sources)
+
+
+def _score_rows(repo, code, start, end):
+    """在评分快照内按原顺序读取当期事实，仅传输双七日特征所需的指标和去重键。"""
+    if code == "product_daily":
+        table, day = "read_product_daily_facts", "business_date"
+        identity_fields = ("listing_id", "source_shop_id", "source_product_id")
+        measures = ("visitors", "product_revenue", "units", "orders", "favorites", "buyers")
+    else:
+        table, day = "read_product_promotion_records", "period_start"
+        identity_fields = ("listing_id",)
+        measures = (
+            "source_row_key",
+            "impressions",
+            "clicks",
+            "spend",
+            "attributed_revenue",
+            "attributed_deals",
+        )
+    return listing_facts.grouped_listing_facts(
+        repo.c,
+        table=table,
+        day=day,
+        day_key=day,
+        measures=measures,
+        identity_fields=identity_fields,
+        order=f"{day},source_shop_id,source_product_id,source_row_key",
+        where=f"dataset_version_id=:version AND {day} BETWEEN :start AND :end",
+        params=dict(version=repo.params[code], start=start, end=end),
     )
 
 
@@ -51,7 +83,10 @@ def build_bundle(repo):
     start, end = repo.end - timedelta(days=59), repo.end
     profiles = repo.profiles()
     rows = observations(
-        repo.rows(start, end), repo.rows(start, end, ads=True), profiles, [(start, end)]
+        _score_rows(repo, "product_daily", start, end),
+        _score_rows(repo, "product_promotion", start, end),
+        profiles,
+        [(start, end)],
     )
     calibration = build_calibration(
         rows, as_of_date=end, authorized_ranges=[(start, end)], favorites_additive=True
@@ -80,6 +115,29 @@ def build_bundle(repo):
         scores=scores,
         parameters=parameters(),
         producer=producer_hash(),
+    )
+
+
+def publication_edges(inputs, start, end, standard):
+    """评分发布、复用与展示共用同一组输入版本、训练区间和观察区间。"""
+    return dict(
+        score_standards=[
+            ("product_history", inputs["product_daily"], start, end - timedelta(days=14)),
+            ("ad_current", inputs["product_promotion"], start, end - timedelta(days=14)),
+            ("profile", inputs["profile_links"], None, None),
+        ],
+        product_scores=[
+            ("product_current", inputs["product_daily"], end - timedelta(days=6), end),
+            (
+                "product_previous",
+                inputs["product_daily"],
+                end - timedelta(days=13),
+                end - timedelta(days=7),
+            ),
+            ("ad_current", inputs["product_promotion"], end - timedelta(days=6), end),
+            ("profile", inputs["profile_links"], None, None),
+            ("standard", standard, None, None),
+        ],
     )
 
 

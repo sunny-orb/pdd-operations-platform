@@ -141,6 +141,57 @@ def test_last_regular_slot_receives_late_day_with_unchanged_catalog_timestamp(sa
     assert receipts == [at("09:40"), at("16:10") + timedelta(days=1)]
 
 
+def test_first_late_observation_and_receipt_recover_together_after_interruption(
+    sales_pg, monkeypatch
+):
+    from app.jobs.source_schedule import run_scheduled_sources
+    from app.modules.data_status.checkpoint_store import CheckpointStore
+
+    code = "shop_daily"
+    receipts = []
+    current = at("09:40")
+    present = True
+
+    def probe():
+        return {
+            "revision": "unchanged",
+            "upstream_day": {
+                "date": (current.date() - timedelta(days=1)).isoformat(),
+                "present": present,
+            },
+        }
+
+    def sync(ids, connection):
+        receipts.extend(current for _ in ids)
+        return dict.fromkeys(ids, True)
+
+    def run():
+        return run_scheduled_sources(sales_pg, {code: probe}, sync, now=current)
+
+    run()
+    current = at("10:50") + timedelta(days=1)
+    present = False
+    run()
+    current += timedelta(minutes=30)
+    present = True
+    with monkeypatch.context() as scoped:
+
+        def interrupt(*args):
+            raise SystemExit
+
+        scoped.setattr(CheckpointStore, "write_pending_daily_receipt", interrupt)
+        with pytest.raises(SystemExit):
+            run()
+    with sales_pg.connect() as c:
+        snapshot = c.scalar(sa.text("SELECT platform_snapshot FROM source_checkpoints"))
+    assert "first_seen_at" not in snapshot["daily_arrivals"][at("10:50").date().isoformat()]
+    current += timedelta(minutes=5)
+    run()  # 发现中断，从发现时刻计算已有重试间隔。
+    current += timedelta(minutes=5)
+    assert run()["sources"] == [code]
+    assert receipts == [at("09:40"), current]
+
+
 def test_daily_receipt_waits_for_evidence_through_weekly_manual_and_next_day(sales_pg):
     from app.jobs.source_schedule import run_scheduled_sources
 

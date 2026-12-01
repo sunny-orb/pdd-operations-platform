@@ -3,7 +3,7 @@
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from .timeliness import ZONE, daily_timeliness
+from .timeliness import ZONE, daily_timeliness, unreceived_late_day
 
 WAREHOUSE_TIMES = ("08:30", "09:40", "10:10", "10:50", "13:10", "15:10", "16:10")
 FEISHU_TIMES = ("08:20", "10:10")
@@ -98,7 +98,9 @@ def late_day_check_at(code, checkpoint, now, warehouse_times=WAREHOUSE_TIMES):
     ):
         return None
     timing = daily_timeliness(checkpoint, now)
-    if timing["state"] != "delayed":
+    if timing["state"] != "delayed" and not (
+        timing.get("observed_at") and unreceived_late_day(checkpoint, now)
+    ):
         return None
     fixed = next_check(code, now, warehouse_times)
     observed = datetime.fromisoformat(timing["observed_at"])
@@ -123,7 +125,7 @@ def late_receipt_day(code, checkpoint, now):
     timing = daily_timeliness(checkpoint, now)
     if timing["state"] == "delayed":
         return date.fromisoformat(timing["required_date"])
-    return None
+    return unreceived_late_day(checkpoint, now)
 
 
 def first_reconciliation(now, time=RECONCILIATION_TIME):

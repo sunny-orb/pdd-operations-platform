@@ -176,16 +176,28 @@ def run_scheduled_sources(
         late_checks = set()
         gaps = DailyGapRepair(None if force else gap_candidates, warehouse_times, clock)
 
-        def observe(code, *, ordinary_check):
+        def observe(code, *, ordinary_check, receipt_target=None):
             if ordinary_check:
                 with c.begin():
                     store.write(
                         c, code, checked_at=clock(), check_status="checking", error_code=None
                     )
             value = _probe(probes[code], clock)
+            day_check = direct_day_check(value, value["checked_at"]) if receipt_target else None
+            arrived = bool(day_check and day_check[:2] == (receipt_target, True))
             with c.begin():
                 store.write(c, code, timing_only=not ordinary_check, **value)
-            return value
+                if arrived:
+                    # 首次见数和待验接收一起提交，进程中断后仍能按同一业务日恢复。
+                    store.write_pending_daily_receipt(c, code, receipt_target)
+                    store.write(
+                        c,
+                        code,
+                        sync_status="running",
+                        sync_started_at=value["checked_at"],
+                        sync_finished_at=None,
+                    )
+            return value, arrived
 
         for code in probes:
             slot = slots.get(code)
@@ -274,13 +286,11 @@ def run_scheduled_sources(
                         last_finished_at=None,
                         **first_task,
                     )
-            before = observe(code, ordinary_check=regular)
-            observed[code] = before
-            digest = before.get("observed_fingerprint")
             confirming = pending_daily_receipt(prior) is not None
             target = late_receipt_day(code, prior, started) if regular else None
-            day_check = direct_day_check(before, before["checked_at"]) if target else None
-            arrived = bool(day_check and day_check[:2] == (target, True))
+            before, arrived = observe(code, ordinary_check=regular, receipt_target=target)
+            observed[code] = before
+            digest = before.get("observed_fingerprint")
             if regular and confirming and not arrived and before["check_status"] == "succeeded":
                 # 保留原接收标记。实查业务日仍不稳定时，下一轮只继续确认。
                 with c.begin():
@@ -298,19 +308,18 @@ def run_scheduled_sources(
                     and _needs_receipt(prior, digest, legacy_tasks.get(code), started)
                 )
             ):
-                ordinary[code] = clock()
+                ordinary[code] = before["checked_at"] if arrived else clock()
                 if arrived:
                     direct_arrivals[code] = target
-                with c.begin():
-                    if arrived:
-                        store.write_pending_daily_receipt(c, code, target)
-                    store.write(
-                        c,
-                        code,
-                        sync_status="running",
-                        sync_started_at=ordinary[code],
-                        sync_finished_at=None,
-                    )
+                else:
+                    with c.begin():
+                        store.write(
+                            c,
+                            code,
+                            sync_status="running",
+                            sync_started_at=ordinary[code],
+                            sync_finished_at=None,
+                        )
             if code in gaps.dates and not digest:
                 with c.begin():
                     gaps.finish(c, code, False)
@@ -345,7 +354,7 @@ def run_scheduled_sources(
             before = observed[code]
             accepted = before.get("observed_fingerprint")
             succeeded = bool(results.get(code)) and code not in deferred
-            after = observe(code, ordinary_check=code in ordinary) if succeeded else {}
+            after = observe(code, ordinary_check=code in ordinary)[0] if succeeded else {}
             finished = clock()
             direct_day = direct_arrivals.get(code)
             confirmed = direct_day_check(after, finished) if direct_day else None

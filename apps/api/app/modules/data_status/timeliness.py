@@ -168,6 +168,25 @@ def source_timeliness(source, checkpoint, now):
     return daily_timeliness(checkpoint, now)
 
 
+def unreceived_late_day(checkpoint, now):
+    """持久保存的超期缺数证据仍可触发接收，包含上次核对中断或首次见数未接收。"""
+    required = now.astimezone(ZONE).date() - timedelta(days=1)
+    saved = checkpoint.get("platform_snapshot", {}).get("daily_arrivals", {})
+    current = _saved_stamps(saved, required)
+    absent = current.get("last_absent_at")
+    first = current.get("first_seen_at")
+    baseline = _saved_stamps(saved, required - timedelta(days=1)).get("first_seen_at")
+    accepted = checkpoint.get("accepted_at")
+    if (
+        baseline
+        and absent
+        and baseline + timedelta(days=1) + GRACE < absent <= now
+        and (first is None or accepted is None or first > accepted)
+    ):
+        return required
+    return None
+
+
 def daily_timeliness(checkpoint, now):
     """调度和页面基于同一组昨日首次见数与今日实查证据判断日报时效。"""
     required = now.astimezone(ZONE).date() - timedelta(days=1)

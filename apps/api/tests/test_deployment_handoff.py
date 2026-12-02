@@ -251,6 +251,12 @@ class FakeProject:
     def check_file(self, name, **_):
         return name in self.files
 
+    def image_matches(self, container, reference):
+        return container["Config"]["Image"] == reference
+
+    def image_reference(self, reference):
+        return reference
+
     def read(self, name):
         return self.files[name]
 

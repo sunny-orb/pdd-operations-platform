@@ -82,7 +82,7 @@ def run(action="preflight"):
             re.fullmatch("[0-9a-f]{64}", item.get("Id", ""))
             and item["Id"].startswith(identifiers[0])
             and item.get("State", {}).get("Running") is True
-            and config.get("Image") == state["manifest"]["worker"]
+            and project.image_matches(item, state["manifest"]["worker"])
             and config.get("User") in ("app", "10001", "10001:10001")
             and config.get("WorkingDir") == "/app"
             and labels.get("com.docker.compose.project") == m.PROJECT

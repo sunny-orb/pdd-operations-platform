@@ -646,6 +646,17 @@ class Runtime:
         self.manifest = manifest
         self.env = self.project.docker_environment(manifest)
 
+    def ensure_image(self, reference):
+        """直传镜像逐次核对本机内容和平台，其余镜像按原仓库摘要拉取。"""
+        image = self.project.image_reference(reference)
+        if image == reference:
+            self.docker(["pull", reference])
+            return
+        actual = self.docker(
+            ["image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", image]
+        )
+        require(actual.strip() == image + " linux/amd64", "TRANSFERRED_IMAGE_MISMATCH")
+
     def requires_feishu(self):
         """由部署端私有运行文件决定认证要求，旧容器/镜像不能自行降级该要求。"""
         if not self.project.check_file(".env.runtime"):
@@ -692,7 +703,7 @@ class Runtime:
             and labels.get("com.docker.compose.service") == service,
             "FOREIGN_CONTAINER",
         )
-        require(value["Config"]["Image"] == image, "CONTAINER_IMAGE_DRIFT")
+        require(self.project.image_matches(value, image), "CONTAINER_IMAGE_DRIFT")
         expected_networks = {self.project.project_name + "_app"}
         if service in ("web", "gateway"):
             expected_networks.add(TRAEFIK_NETWORK)
@@ -737,6 +748,10 @@ class Runtime:
         config = compose_config(
             self.project, manifest, slot=slot, gateway_image=gateway_image
         )
+        for service in config["services"].values():
+            image = self.project.image_reference(service["image"])
+            if image != service["image"]:
+                service.update(image=image, pull_policy="never")
         self.project.write(".compose.handoff.json", json.dumps(config).encode())
         return self.docker(
             [
@@ -778,8 +793,8 @@ class Runtime:
             disk.f_bavail * disk.f_frsize >= 128 * 1024 * 1024,
             "INSUFFICIENT_RELEASE_DISK_SPACE",
         )
-        self.docker(["pull", manifest["api"]])
-        self.docker(["pull", manifest["web"]])
+        self.ensure_image(manifest["api"])
+        self.ensure_image(manifest["web"])
         schema_manifest = schema_manifest or manifest
         status = self.compose(
             schema_manifest, "blue", schema_manifest["web"], ["run", "--rm", "--no-deps", "database"]
@@ -811,7 +826,7 @@ class Runtime:
                     "pdd.release.extraction=" + nonce,
                     "--label",
                     "traefik.enable=false",
-                    image,
+                    self.project.image_reference(image),
                 ]
             ).strip()
             require(
@@ -823,7 +838,7 @@ class Runtime:
             if created:
                 value = json.loads(self.docker(["inspect", identifier]))[0]
                 require(
-                    value["Config"]["Image"] == image
+                    self.project.image_matches(value, image)
                     and value["Config"]["Labels"].get("pdd.release.project")
                     == self.project.project_name
                     and not value["State"]["Running"]
@@ -873,7 +888,7 @@ class Runtime:
             labels = value["Config"].get("Labels") or {}
             require(
                 value["Name"] == "/" + intent["name"]
-                and value["Config"]["Image"] == intent["image"]
+                and self.project.image_matches(value, intent["image"])
                 and labels.get("pdd.release.project") == self.project.project_name
                 and labels.get("pdd.release.extraction") == intent["nonce"],
                 "EXTRACTION_CONTAINER_DRIFT",
@@ -918,7 +933,7 @@ class Runtime:
             protected=protected,
         )
         if previous_manifest is not None:
-            self.docker(["pull", previous_manifest["web"]])
+            self.ensure_image(previous_manifest["web"])
             self.assets.prepare(
                 self.archive(previous_manifest["web"]),
                 previous_manifest["commit"],

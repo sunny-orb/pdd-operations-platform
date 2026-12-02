@@ -1,6 +1,7 @@
 """本地真实文件系统验证发布边界；Docker外部操作由可控进程边界替代。"""
 
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -34,6 +35,68 @@ def manifest(digit="a"):
             for name in ("api", "web", "worker")
         },
     }
+
+
+def image_proof():
+    """复现构建清单引用的 OCI 索引、平台清单和本机镜像 ID。"""
+    config = "sha256:" + "c" * 64
+    child = json.dumps({"schemaVersion": 2, "config": {
+        "mediaType": "application/vnd.oci.image.config.v1+json", "digest": config,
+    }, "layers": []})
+    descriptor = {
+        "platform": {"os": "linux", "architecture": "amd64"},
+        "digest": "sha256:" + hashlib.sha256(child.encode()).hexdigest(),
+        "size": len(child.encode()),
+    }
+    index = json.dumps({"schemaVersion": 2, "manifests": [descriptor]})
+    ref = manifest()["api"].split("@")[0] + "@sha256:" + hashlib.sha256(index.encode()).hexdigest()
+    return ref, config, [index, child]
+
+
+def test_transferred_image_uses_exact_config_for_compose_and_inspection(project):
+    module, _ = project
+    ref, expected, proof = image_proof()
+    with module.Project() as controller:
+        controller.write(".image-proofs.json", json.dumps({ref: proof}).encode())
+        assert controller.image_reference(ref) == expected
+        assert controller.image_reference(manifest()["web"]) == manifest()["web"]
+        assert controller.image_matches({"Config": {"Image": expected}, "Image": expected}, ref)
+        assert not controller.image_matches({"Config": {"Image": expected}, "Image": "wrong"}, ref)
+        runtime = controller.handoff().runtime
+        runtime.docker = lambda _: None
+        runtime.compose(dict(manifest(), api=ref), "blue", manifest()["web"], ["config"])
+        config = json.loads(controller.read(".compose.handoff.json"))
+        for name in ("database", "api_blue"):
+            assert config["services"][name]["image"] == expected
+            assert config["services"][name]["pull_policy"] == "never"
+
+
+@pytest.mark.parametrize("change", ["index", "child", "wrong-platform"])
+def test_transferred_image_rejects_mismatched_digest_or_platform(project, change):
+    module, _ = project
+    ref, _, proof = image_proof()
+    if change == "child":
+        proof[1] = proof[1].replace("c" * 64, "d" * 64)
+    elif change == "index":
+        proof[0] += " "
+    else:
+        proof[0] = proof[0].replace("amd64", "arm64")
+        ref = ref.split("@")[0] + "@sha256:" + hashlib.sha256(proof[0].encode()).hexdigest()
+    with module.Project() as controller:
+        controller.write(".image-proofs.json", json.dumps({ref: proof}).encode())
+        with pytest.raises(module.BoundaryError, match="IMAGE_PROOF"):
+            controller.image_reference(ref)
+
+
+def test_transfer_preflight_rejects_wrong_local_platform(project):
+    module, _ = project
+    ref, image, proof = image_proof()
+    with module.Project() as controller:
+        controller.write(".image-proofs.json", json.dumps({ref: proof}).encode())
+        runtime = controller.handoff().runtime
+        runtime.docker = lambda args: image + " linux/arm64"
+        with pytest.raises(ValueError, match="TRANSFERRED_IMAGE_MISMATCH"):
+            runtime.ensure_image(ref)
 
 
 @pytest.fixture
@@ -136,6 +199,7 @@ def test_account_cannot_be_overridden_by_environment(project, monkeypatch, docke
         ".handoff.json",
         ".compose.handoff.json",
         ".asset-extraction.json",
+        ".image-proofs.json",
     ],
 )
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])

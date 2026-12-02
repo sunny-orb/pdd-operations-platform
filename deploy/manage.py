@@ -38,6 +38,7 @@ STATE = (
     ".handoff.json",
     ".compose.handoff.json",
     ".asset-extraction.json",
+    ".image-proofs.json",
 )
 FILES = UPLOADS + STATE + (".env", ".env.runtime", ".htpasswd", "compose.sync.yaml")
 
@@ -66,12 +67,44 @@ def validate_manifest(value):
         require(
             isinstance(value[name], str)
             and re.fullmatch(
-                rf"ghcr.io/sunny-orb/pdd-operations-platform-{name}@sha256:[0-9a-f]{{64}}",
+                rf"ghcr\.io/sunny-orb/pdd-operations-platform-{name}@sha256:[0-9a-f]{{64}}",
                 value[name],
             ),
             "INVALID_IMAGE",
         )
     return value
+
+
+def verified_image_id(reference, documents):
+    """将构建清单摘要沿原始 OCI 文档验证到 linux/amd64 镜像配置摘要。"""
+    require(isinstance(documents, list) and len(documents) in (1, 2), "INVALID_IMAGE_PROOF")
+    expected = reference.split("@", 1)[1]
+    size = None
+    for pos, raw in enumerate(documents):
+        require(isinstance(raw, str) and len(raw) <= 128_000, "INVALID_IMAGE_PROOF")
+        data = raw.encode()
+        require(size is None or size == len(data), "IMAGE_PROOF_DESCRIPTOR_SIZE")
+        require("sha256:" + hashlib.sha256(data).hexdigest() == expected, "IMAGE_PROOF_DIGEST")
+        doc = json.loads(data)
+        require(isinstance(doc, dict) and doc.get("schemaVersion") == 2, "INVALID_IMAGE_PROOF")
+        if pos < len(documents) - 1:
+            children = [
+                item for item in doc.get("manifests", [])
+                if item.get("platform", {}).get("os") == "linux"
+                and item.get("platform", {}).get("architecture") == "amd64"
+            ]
+            require(len(children) == 1, "IMAGE_PROOF_PLATFORM")
+            expected, size = children[0]["digest"], children[0]["size"]
+    config = doc.get("config", {})
+    require(
+        config.get("mediaType") in {
+            "application/vnd.oci.image.config.v1+json",
+            "application/vnd.docker.container.image.v1+json",
+        }
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", config.get("digest", "")),
+        "IMAGE_PROOF_CONFIG",
+    )
+    return config["digest"]
 
 
 class Project:
@@ -83,6 +116,22 @@ class Project:
     @property
     def root(self):
         return ROOT
+
+    def image_reference(self, reference):
+        """按构建清单验证 SSH 直传镜像的内容 ID，供 Docker 直接启动。"""
+        if not self.check_file(".image-proofs.json", private=True):
+            return reference
+        proofs = json.loads(self.read(".image-proofs.json"))
+        if reference not in proofs:
+            return reference
+        return verified_image_id(reference, proofs[reference])
+
+    def image_matches(self, container, reference):
+        actual = container["Config"]["Image"]
+        if actual == reference:
+            return True
+        expected = self.image_reference(reference)
+        return expected != reference and actual == expected and container["Image"] == expected
 
     @property
     def project_name(self):

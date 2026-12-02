@@ -56,6 +56,10 @@ Web镜像自身负责响应压缩与静态资源缓存，不依赖或修改共�
 
 ## 构建与部署是两个独立入口
 
+服务器无法连接 GHCR 时，可以从能直连官方仓库的发布机取得同次构建的 linux/amd64 镜像，通过固定 SSH 端点将 Docker 镜像归档送入项目 Docker 的 `image load`。发布机先按构建清单核对三个仓库摘要，逐层验证下载内容并检查镜像配置中的构建提交。服务器项目目录的 `.image-proofs.json` 以完整仓库摘要为键，值依次保存原始 OCI 索引及其 linux/amd64 清单的 UTF-8 文本，单平台清单直接保存原文。文件采用项目受控写入和 600 权限，保留运行和可回退版本所需的条目。
+
+发布器从受信构建摘要重新计算每份原文的 SHA-256，按平台清单取得不可变配置 ID，并在准备阶段向 Docker 核对镜像 ID 与平台。数据库维护容器、API、静态文件提取及恢复的 Worker 均使用已验证的镜像。运行快照保留原始 GHCR 摘要，同一套认证、预热、切流及回退检查继续执行。恢复 Worker 时，通过 `Project.image_reference` 获取这份清单对应的 `WORKER_IMAGE`。
+
 1. **仅构建发布镜像：`.github/workflows/build.yml`。** 只允许workflow_dispatch，先调用CI，再构建linux/amd64的API/Web/Worker并推送GHCR，上传`release-manifest` artifact，保存30天。清单含提交SHA及三个镜像digest。没有SSH、服务器访问或部署job。“仅构建”仍包含发布镜像到GHCR，并非纯本机编译；2026-11-04运行41764958544已成功。
 2. **部署已构建版本：`.github/workflows/deploy.yml`。** 只允许workflow_dispatch，必须输入上述成功构建的run_id。整个job引用production环境。通过只读GitHub API确认构建属于本仓库、build.yml、workflow_dispatch且已成功结束；下载该运行的清单，checkout该构建提交，再确认清单SHA与checkout一致，才允许SSH。不会重新构建镜像，也不自动初始化数据库。
 3. 不存在workflow_run串联、推送标签自动部署或构建成功自动部署。若artifact过期或不存在，部署停止；需重新构建并审阅新的清单，不靠猜tag恢复。

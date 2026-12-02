@@ -38,7 +38,7 @@
 
 所有接口前缀 `/api/v1/auth`，响应 `Cache-Control: no-store`。GET `/session` 返回 `data.enabled/authenticated/user/csrf_token`，user仅含name和可空avatar_url；GET `/feishu/start?return_to=` 重定向授权页，GET `/feishu/callback` 消费状态并颁发 Cookie，POST `/logout` 撤销会话。失败回到 `/login?reason=...`，不在 URL 中透传上游异常或令牌。返回页面仅允许五页及 `/store-sales` 兼容路径及其查询参数，拒绝外域、反斜线、控制字符和协议相对路径。
 
-`AUTH_MODE=gateway` 保持现行兼容模式（当前线上按用户此前决定匿名，本地开发也不认证），它自身不提供访问保护；切为 `feishu` 时必须配置 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_TENANT_KEY`、`AUTH_ORIGIN` 和数据库，缺项直接拒绝启动。`FEISHU_ALLOWED_OPEN_IDS` 可选 JSON 白名单，空时仅由企业及飞书可用范围授权。`AUTH_SESSION_SECONDS` 默认259200、300–259200。生产 origin 必须 HTTPS；开发只允许 localhost/127.0.0.1 的 HTTP。固定回调为 origin + `/api/v1/auth/feishu/callback`，不信任 Host/转发头构造回调。
+正式站已启用 `AUTH_MODE=feishu`，必须配置 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_TENANT_KEY`、`AUTH_ORIGIN` 和数据库，缺项直接拒绝启动。`FEISHU_ALLOWED_OPEN_IDS` 是可选 JSON 白名单，正式站留空，按企业身份和应用全员可用范围授权。`AUTH_SESSION_SECONDS` 为 259200，支持范围为 300–259200。生产 origin 必须为 HTTPS，开发仅允许 localhost/127.0.0.1 使用 HTTP。回调固定为 origin + `/api/v1/auth/feishu/callback`。历史及本地兼容模式 `gateway` 将访问控制交给外层网关自身。[生产验收](../validation/2026-12-02.md#feishu-auth-production)
 
 Cookie 为 HttpOnly、SameSite=Lax、Path=/、host-only，HTTPS 使用 Secure 及 `__Host-` 前缀。写操作校验固定 Origin 和从当前会话派生的 CSRF 请求头；全部业务 `/api/v1`（含助手、来源状态、系统状态和未知路径）统一校验会话。健康接口公开但无业务数据。401清除前端查询及助手并返回登录页。网关/Nginx/uvicorn访问日志对认证回调禁记查询参数；正式启用时必须确认所有流量均经过认证版本。
 

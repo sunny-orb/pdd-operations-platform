@@ -2,9 +2,11 @@
 
 [登录页五方案Playground与蓝色主题预览](validation/2026-12-01.md#login-playground)（2026-12-01，用户已选择E）。
 
-更新日期：2026-12-01。本文维护验收要求与证据入口；执行记录按日期放在 `validation/`，当前进度只见 [TODO](../TODO.md)。范围见[需求](requirements.md)，数据边界见[数据契约](data-contract.md)，调查见[来源证据](source-evidence.md)。测试、样例交付、真实接入与生产上线分别验收。
+更新日期：2026-12-02。本文维护验收要求与证据入口；执行记录按日期放在 `validation/`，当前进度只见 [TODO](../TODO.md)。范围见[需求](requirements.md)，数据边界见[数据契约](data-contract.md)，调查见[来源证据](source-evidence.md)。测试、样例交付、真实接入与生产上线分别验收。
 
 ## 验证记录索引
+
+[业务 PG 内网切换、来源数仓公网与五页对账](validation/2026-12-02.md#pg-private-route)（2026-12-02，生产）。
 
 [飞书默认浅蓝图标发布、正式登录页与认证发布保护](validation/2026-12-02.md)（2026-12-02，远端检查及构建通过；生产切换受服务器外网TLS连接阻塞）。
 

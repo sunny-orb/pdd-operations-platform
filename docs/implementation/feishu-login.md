@@ -54,19 +54,6 @@ Cookie 为 HttpOnly、SameSite=Lax、Path=/、host-only，HTTPS 使用 Secure �
 
 2026-12-02只修改以上已有应用的图标，未新建应用。使用飞书默认`skyBlue + AppDefaultFilled`资源，浅蓝渐变#10C1FF→#00A6FD，保存为`docs/assets/feishu-app-icon-sky-blue.svg`。图形、渐变和内阴影沿[官方控制台构造](https://lf-package-cn.feishucdn.com/obj/feishu-static/developer/console/frontend/js/app-4915980a.js)与[官方立方体路径](https://lf-package-cn.feishucdn.com/obj/feishu-static/developer/console/frontend/js/vendors-8928c777-98d48575.js)，未自行重绘。默认配色选择器位于创建面板，查看后已关闭；将原版浅蓝资源上传至已有应用，并核对列表显示；随后发布原应用1.0.2使修改在线上生效，版本页显示已发布，权限变更为空、仍为所有员工可用。登录页和看板仍使用此前指定的平台favicon。
 
-## 登录页视觉 Playground
+## 正式登录页
 
-开发环境入口 `/login?playground=1&variant=E`，保留A留白字境、B流光分屏、C深蓝静谧、D蓝色切面和E云雾悬浮五种独立布局供比较。主题沿看板蓝色（主色#1768d9、文字#142b49），文案大意保留“登录运营工作台／经营全貌，一处掌握／使用飞书登录／使用公司飞书账号继续”，不新增营销标语或英文装饰。
-
-用户已认可E光雾背景，并以最新截图确定中间采用居中卡片布局：柔和圆角白卡内依次排列图标、完整标题、副标题、蓝色圆角按钮和公司账号提示。页面左上角使用用户指定的平台蓝色圆角图标，复用现有`/favicon.svg`；看板与正式登录页页头也已使用该资源。用户随后建议引入飞书标识，卡片顶部改用飞书彩色标识，避免与左上角平台图标重复。素材未经改形或改色，保存为`apps/web/public/feishu-logo.svg`，来自[官方指南](https://open.feishu.cn/document/sso/web-application-end-user-consent/guide)实际引用的[SVG资源](https://lf-package-cn.feishucdn.com/obj/feishu-static/lark/open/doc/frontend/favicon-logo.svg)。不使用旧的线框四宫格图标。E标题为一行“登录运营工作台”，不拆分小字“登录”。
-
-预览可点方案、左右键切换、桌面/手机预览、放大和标记选择，URL保留方案字母；喜欢和选中仅在本次页面内保留，不写服务器。临时组件以 `.prototype` 命名，只在Vite开发模式按需装载，不进入生产构建。预览不查询经营数据或会话，不触发飞书授权；登录按钮仅展示预览提示。正式登录认证、三天会话及侧栏账户沿现有实现。用户已选定E，正式登录页独立落实该视觉，保留真实认证、三天会话和失败重试；开发预览不作为生产路由发布。
-
-## 实施与验收顺序
-
-使用 writing-plans、executing-plans、test-driven-development 技能，按用户已给的实施授权在当前干净的 `codex/sunny-dev` 分支完成。
-
-1. 先写后端安全与真实PG测试并确认因缺少登录能力失败，再实现设置、连接器、认证仓储、路由和全局校验。
-2. 先写前端未登录隔离/登录返回/退出和过期清理测试，再实现 AuthBoundary、登录页及导航账户入口，助手写请求携带 CSRF。
-3. 飞书独立应用配置生产与本机回调，仅基本身份权限；人员范围按用户确认。应用发布需飞书管理员审核时保留具体状态，不替代管理员批准。
-4. 运行 check、完整测试、build、真实PG迁移及浏览器登录/拒绝/退出核验，更新问题台账、验证和TODO。按已获上线授权走正式CI/CD；提交、推送及实际上线分别记录。
+登录页沿用看板蓝色与光雾背景，左上角显示平台图标。居中白色圆角卡片依次显示飞书标识、“登录运营工作台”、“经营全貌，一处掌握”、“使用飞书登录”按钮和公司账号提示。平台图标使用 `apps/web/public/favicon.svg`，飞书标识使用 `apps/web/public/feishu-logo.svg`。[飞书官方原图](https://lf-package-cn.feishucdn.com/obj/feishu-static/lark/open/doc/frontend/favicon-logo.svg) · [桌面与手机验收](../validation/2026-12-02.md#正式登录页与本地发布保护)

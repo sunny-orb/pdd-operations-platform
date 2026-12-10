@@ -143,7 +143,7 @@ export function AssistantWorkspace({ children }: { children: ReactNode }) {
     pageScope?.page === currentPage ? pageScope : { page: currentPage, subject: null, context: {} };
   const [scopeId, setScopeId] = useState(0);
   const [origin, setOrigin] = useState<AssistantScope | null>(null);
-  const [following, setFollowing] = useState(true);
+  const [following, setFollowing] = useState(false);
   const page = following ? currentScope : globalScope;
   const product = page.subject;
   const pageReady = !following || Object.keys(currentScope.context).length > 0;

@@ -107,6 +107,81 @@ def format_forecast(result, source, coverage):
     return "\n\n".join([*(texts[key] for key in order if key in texts), citation(source)])
 
 
+def _window_projection(connection, base, source, start, end, today):
+    """回答本次期间的试算，依据只记录实际用到的 F01 版本和 SOP。"""
+    from app.modules.knowledge.forecast_calculation import calculate_window_projection
+    from app.modules.sales.forecast_inputs import read_projection_days
+
+    terms = source["rule"]["terms"]
+    checked_through = min(end, today - timedelta(days=1))
+    daily, version, retained = read_projection_days(
+        connection,
+        start=start,
+        checked_through=checked_through,
+        sample_days=max(term["days"] for term in terms),
+    )
+    result = calculate_window_projection(
+        source["rule"], start=start, end=end, daily=daily, checked_through=checked_through
+    )
+    period = f"{start:%Y-%m-%d}" if start == end else f"{start:%Y-%m-%d} 至 {end:%Y-%m-%d}"
+    total, actual, estimated = (result[k] for k in ("total", "actual", "estimated"))
+    outcome = "unavailable" if total is None else "scenario" if estimated is not None else "closed"
+    lines, facts, notes = [], [], []
+    if total is not None:
+        label = "GMV 试算" if estimated is not None else "实际 GMV"
+        lines.append(f"{period}，拼多多六店**{label} {money(total)}**。")
+        facts.append(
+            fact(
+                "period_gmv",
+                label,
+                total,
+                "currency",
+                status="estimated" if estimated is not None else "observed",
+            )
+        )
+    else:
+        lines.append(f"{period}，拼多多六店暂无法给出完整 GMV。")
+    if result["missing"]:
+        first = result["missing"][0]
+        lines.append(f"{first:%m月%d日}等 {len(result['missing'])} 天缺完整六店日报。")
+    elif actual is not None and result["estimate_days"]:
+        lines.append(f"截至 {result['actual_end']:%m月%d日}该区间已成交 {money(actual)}。")
+        facts.append(fact("actual", "区间实绩", actual, "currency"))
+    if estimated is not None:
+        lines.append(
+            f"用截至 {result['cutoff']:%m月%d日}的完整日报，"
+            f"按加权日均 {money(result['center_daily'])} "
+            f"估算区间内其余 {result['estimate_days']} 天约 {money(estimated)}。"
+            "试算假设近期销售速度延续，活动、库存和投放变化未计入。"
+        )
+        if actual is not None or result["missing"]:
+            facts.append(
+                fact("estimated", "未覆盖日期试算", estimated, "currency", status="estimated")
+            )
+        if result["estimated_from"] <= checked_through:
+            overdue = (checked_through - result["estimated_from"]).days + 1
+            lines.append(f"试算包含 {overdue} 天已过但日报未齐的日期。")
+        notes.extend(clause["quote"] for clause in _center_clauses(source))
+    elif result["estimate_days"]:
+        lines.append(f"最近的完整日报不足以覆盖公式要求的连续 {result['sample_days']} 天。")
+    if retained:
+        lines.append("使用的是上次成功同步的销售日报。")
+    evidence = report(
+        **{
+            **base,
+            "title": "六店 GMV 期间试算" if result["estimate_days"] else "六店 GMV 实绩",
+            "source": "六店销售日报",
+            "version": version,
+            "versions": {**base["versions"], "forecast_sales": version},
+        },
+        period={"date_from": start, "date_to": end},
+        scope={"month": start.strftime("%Y-%m"), "start": start, "end": end},
+        facts=facts,
+        notes=notes,
+    )
+    return dict(evidence, answer="\n\n".join([*lines, citation(source)]), forecast_status=outcome)
+
+
 def _center_clauses(source):
     """引用已通过校验的公式；原文另行定义加权日均时一并给出权重。"""
     evidence = (source.get("rule") or {}).get("evidence", {})
@@ -137,7 +212,7 @@ def _source_unavailable(source):
             return "\n\n".join(lines)
         return f"新版 SOP 含当前暂未支持的规则，月末估计待更新。\n\n{citation(source)}"
     if state == "pending" and source.get("revision") is not None:
-        return "这次未能核验最新版预测 SOP，暂时无法给出正式金额。"
+        return "这次未能核验最新版预测 SOP，暂时无法给出预测金额。"
     return {
         "unavailable": "预测 SOP 原文当前不可访问，已暂停引用。",
         "expired": "本次未能确认飞书的当前版本，暂时无法引用。",
@@ -273,7 +348,11 @@ def _read_verified(engine, capability, params, verified):
                 return dict(
                     report(
                         **base,
-                        scope={key: params.get(key) for key in ("month", "cutoff")}
+                        scope={
+                            key: params.get(key)
+                            for key in ("month", "cutoff", "start", "end")
+                            if key in params
+                        }
                         if not method
                         else {},
                     ),
@@ -297,6 +376,8 @@ def _read_verified(engine, capability, params, verified):
                 )
             month = date.fromisoformat(params["month"] + "-01")
             today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            if start := params.get("start"):
+                return _window_projection(connection, base, source, start, params["end"], today)
             cutoff = params.get("cutoff")
             as_of = cutoff + timedelta(days=1) if cutoff else today
             result, inputs, version = evaluate(connection, source, month, as_of)

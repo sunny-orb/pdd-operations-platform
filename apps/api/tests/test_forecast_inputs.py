@@ -96,6 +96,42 @@ def f01_store(engine, tmp_path):
     )
 
 
+def test_period_trial_reads_only_verified_f01_days(sales_pg, tmp_path):
+    from app.modules.assistant.forecast_reports import _window_projection
+
+    rows = source_days(8)
+    for row in rows[:6]:
+        row.update({"统计金额": 0, "销售收入（GMV）": 0, "做单金额": None})
+    # 第八日尚在经营，日报不得进入实绩。第七日后推三天，每日 6 店各 9 元。
+    store = f01_store(sales_pg, tmp_path)
+    published = store.publish_candidate(read_source(rows))
+    base = dict(domain="sales", capability="sales_forecast", versions={"forecast_sop": "4"})
+    source = {
+        "state": "active",
+        "source_url": "https://example.com/sop",
+        "rule": {"terms": [{"days": 3, "weight": "0.7"}, {"days": 7, "weight": "0.3"}]},
+    }
+    with read_transaction(sales_pg) as c:
+        result = _window_projection(
+            c, base, source, date(2026, 11, 7), date(2026, 11, 10), date(2026, 11, 8)
+        )
+    facts = {fact["key"]: Decimal(fact["value"]) for fact in result["facts"]}
+    expected = Decimal(54) + 3 * (Decimal(54) * Decimal("0.7") + Decimal(324) / 7 * Decimal("0.3"))
+    assert abs(facts["period_gmv"] - expected) < Decimal("0.000001")
+    assert facts["actual"] == 54 and result["versions"]["forecast_sales"] == published.version_id
+    assert "截至 11月07日" in result["answer"] and result["forecast_status"] == "scenario"
+
+    # 中间缺一家店，不能把缺日报从区间里静默略去，也不能补成 0。
+    rows[30].update({"统计金额": None, "销售收入（GMV）": 0, "做单金额": None})
+    store.publish_candidate(read_source(rows))
+    with read_transaction(sales_pg) as c:
+        result = _window_projection(
+            c, base, source, date(2026, 11, 1), date(2026, 11, 10), date(2026, 11, 8)
+        )
+    assert result["forecast_status"] == "unavailable"
+    assert "11月06日" in result["answer"] and not result["facts"]
+
+
 def test_forecast_uses_contiguous_six_store_f01_excludes_today_and_freezes_versions(
     sales_pg, tmp_path
 ):

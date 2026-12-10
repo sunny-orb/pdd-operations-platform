@@ -99,7 +99,7 @@ get_product_performance 查单款经营异常，get_product_promotion 查单款�
 店铺推广汇总支持总体及渠道，逐日明细不等于店铺排行。
 需要各店对比可查sales_shops中的推广字段，或指定店铺读推广汇总，不能把几行日明细当全店排名。
 每个列表有真实total和分页范围，不能把限量明细加和当作总体。需要下一页时使用offset。
-预测六店月末GMV用sales_forecast。问已卖多少、目标还差多少直接查经营或目标数据。
+六店GMV预测或指定期间试算用sales_forecast，时间以用户问题为准。问已卖多少、目标还差多少直接查经营或目标数据。
 业务 SOP 共用 business_knowledge。按问题和对话从短目录选适用的 document_key；需要时不带 key 取目录。
 只打开适用的文档，keyword 写想核对的原文。相似文档按适用场景区分，指代有歧义可澄清。
 动作题先读原文，涉及当期表现再查经营事实。自行提出的动作标为「经营建议」。
@@ -209,11 +209,22 @@ class ExplanationContext(BaseModel):
 
 
 class ForecastContext(BaseModel):
-    """只保留用户要求回看的截止日。普通页面的日期筛选独立传递。"""
+    """保留预测的月度截止日或试算期间。普通页面筛选独立传递。"""
 
     model_config = ConfigDict(extra="forbid")
     month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
     cutoff: date | None = None
+    start: date | None = None
+    end: date | None = None
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if (self.start is None) != (self.end is None) or (
+            self.start is not None
+            and (self.cutoff is not None or not 0 <= (self.end - self.start).days < 366)
+        ):
+            raise ValueError("预测区间无效")
+        return self
 
 
 class ChatScope(BaseModel):
@@ -706,10 +717,16 @@ class QueryRun:
         result["versions"] = dict(list(known.items())[-20:])
         forecast = next((r for r in self.reports if r.get("capability") == "sales_forecast"), None)
         if forecast and forecast["scope"].get("month"):
-            result["forecast"] = {k: forecast["scope"].get(k) for k in ("month", "cutoff")}
+            result["forecast"] = {
+                k: forecast["scope"][k]
+                for k in ("month", "cutoff", "start", "end")
+                if k in forecast["scope"]
+            }
         elif self.scope.forecast:
             keep = all(r.get("capability") == "business_knowledge" for r in self.reports)
-            result["forecast"] = self.scope.forecast.model_dump(mode="json") if keep else None
+            result["forecast"] = (
+                self.scope.forecast.model_dump(mode="json", exclude_none=True) if keep else None
+            )
         if explanation:
             result["explanation"] = explanation.model_dump(mode="json")
         if latest_context == "business":

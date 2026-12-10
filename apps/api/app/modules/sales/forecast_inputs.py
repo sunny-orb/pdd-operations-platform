@@ -1,4 +1,4 @@
-"""月度预测只读同一快照中的 F01 日报与平台目标。"""
+"""预测只读同一快照中的 F01 日报与平台目标。"""
 
 from calendar import monthrange
 from datetime import date, timedelta
@@ -75,7 +75,7 @@ def _monthly_target(connection, version, month, month_end):
 
 
 def _sales_days(connection, version, start, end):
-    """每月最多返回31行；先按店日核对，再汇总六店，同键重复不能放大金额。"""
+    """限定日期后先按店日核对，再汇总六店，同键重复不能放大金额。"""
     params = {"version": version, "month": start, "end": end, "members": list(MEMBERS)}
     rows = connection.execute(
         sa.text("""
@@ -129,6 +129,31 @@ def _source_complete_through(connection, version, month):
     return day.isoformat() if day is not None else None
 
 
+def _is_forecast_sales_source(version):
+    return (
+        version
+        and version["row_schema_revision"] == F01_GMV_REVISION
+        and version["source_system"] == "feishu"
+        and version["source_locator"] == SPECS["shop_refunds"].locator
+    )
+
+
+def read_projection_days(connection, *, start: date, checked_through: date, sample_days: int):
+    """返回指定期间及试算所需回看窗口的完整六店日报。缺店、重复或金额异常均保留缺口。"""
+    version = read_forecast_publications(connection).get("shop_refunds")
+    if not _is_forecast_sales_source(version):
+        return {}, None, False
+    # 月末/跨月近期日均沿用同店同口径，每次最多多读一个月以容纳迟到的销售日。
+    anchor = min(start, checked_through - timedelta(days=sample_days + 30))
+    observed = _sales_days(connection, version["id"], anchor, checked_through)
+    daily = {
+        day: row["gmv"]
+        for day, row in observed.items()
+        if not row["duplicates"] and not row["invalid"] and set(row["present"]) == set(MEMBERS)
+    }
+    return daily, version["id"], version["status"] == "failed"
+
+
 def read_forecast_inputs(connection: Connection, *, month: date, as_of: date) -> dict:
     """在调用者的只读 RR 事务内，按上海核验日（不含当日）取自然月连续六店日报。"""
     month = month.replace(day=1)
@@ -166,11 +191,7 @@ def read_forecast_inputs(connection: Connection, *, month: date, as_of: date) ->
     }
     if not version:
         return inputs
-    if (
-        version["row_schema_revision"] != F01_GMV_REVISION
-        or version["source_system"] != "feishu"
-        or version["source_locator"] != SPECS["shop_refunds"].locator
-    ):
+    if not _is_forecast_sales_source(version):
         coverage["sales_state"] = "projection_unavailable"
         return inputs
     if end < month:

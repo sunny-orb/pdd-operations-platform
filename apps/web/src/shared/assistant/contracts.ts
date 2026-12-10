@@ -15,7 +15,12 @@ const riskReference = z.object({
   date_from: z.string(),
   date_to: z.string(),
 });
-const forecastContext = z.object({ month: z.string(), cutoff: z.string().nullable() });
+const forecastContext = z.object({
+  month: z.string(),
+  cutoff: z.string().nullish(),
+  start: z.string().nullish(),
+  end: z.string().nullish(),
+});
 const explanationContext = z.object({
   view: z.enum(["all", "products", "promotion_store", "promotion_product", "sales", "aftersales"]),
   report_id: z.string().nullable().optional(),

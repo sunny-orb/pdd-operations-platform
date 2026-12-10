@@ -42,6 +42,7 @@ def test_recognizes_monthly_forecast_without_intercepting_other_queries(question
         ("预测选中月的GMV", "2026-10", date(2026, 10, 1)),
         ("2025年11月月底能卖多少", None, date(2025, 11, 1)),
         ("预测本月GMV", None, date(2026, 11, 1)),
+        ("预测2026-11的GMV", None, date(2026, 11, 1)),
         ("预测下月GMV", None, date(2026, 12, 1)),
     ],
 )
@@ -258,3 +259,117 @@ def test_historical_snapshot_can_be_requested_in_operating_language():
     q = "按11月25日的完整日报预测11月GMV，截至11月25日"
     assert forecast_period(q, None, TODAY) == (date(2026, 11, 1), date(2026, 11, 25))
     assert forecast_period("按近3日和7日的日均预测本月GMV", None, TODAY)[0] == date(2026, 11, 1)
+
+
+@pytest.mark.parametrize(
+    ("question", "start", "end"),
+    [
+        ("预测明天GMV", date(2026, 11, 28), date(2026, 11, 28)),
+        ("预测未来7天的GMV", date(2026, 11, 28), date(2026, 12, 4)),
+        ("预测下周的GMV", date(2026, 11, 30), date(2026, 12, 6)),
+        ("估算11月28日到12月3日的成交额", date(2026, 11, 28), date(2026, 12, 3)),
+        ("预计11月能卖多少，到29号累计", date(2026, 11, 1), date(2026, 11, 29)),
+        ("预测下月GMV", date(2026, 12, 1), date(2026, 12, 31)),
+        ("预计2026年第4季度GMV", date(2026, 10, 1), date(2026, 12, 31)),
+        ("预测2026-12-01至2026-12-10的GMV", date(2026, 12, 1), date(2026, 12, 10)),
+        ("预测下周一GMV", date(2026, 11, 30), date(2026, 11, 30)),
+        ("预测今天到下周一GMV", date(2026, 11, 27), date(2026, 11, 30)),
+        ("预测本周二到周五GMV", date(2026, 11, 24), date(2026, 11, 27)),
+        ("预测11月29日到明年1月2日GMV", date(2026, 11, 29), date(2027, 1, 2)),
+        ("预估2026.11.28-2026.12.04的GMV", date(2026, 11, 28), date(2026, 12, 4)),
+        ("预测2027-01的GMV", date(2027, 1, 1), date(2027, 1, 31)),
+        ("预测明年第一季度的GMV", date(2027, 1, 1), date(2027, 3, 31)),
+        ("预计截止到12月20日的GMV", date(2026, 12, 1), date(2026, 12, 20)),
+    ],
+)
+def test_forecast_accepts_specific_periods_without_changing_month_end(question, start, end):
+    from app.modules.assistant.forecast_answers import forecast_window
+
+    assert forecast_window(question, None, TODAY) == (start, end)
+
+
+def test_window_projection_keeps_observed_and_estimated_gmv_separate():
+    from decimal import Decimal
+
+    from app.modules.knowledge.forecast_calculation import calculate_window_projection
+
+    daily = {date(2026, 11, day): Decimal(day * 1000) for day in range(20, 27)}
+    terms = [{"days": 3, "weight": "0.7"}, {"days": 7, "weight": "0.3"}]
+    result = calculate_window_projection(
+        {"terms": terms},
+        start=date(2026, 11, 25),
+        end=date(2026, 12, 2),
+        daily=daily,
+        checked_through=date(2026, 11, 26),
+    )
+    assert result["actual"] == Decimal(51000)
+    assert result["center_daily"] == Decimal(24400)
+    assert result["estimated"] == Decimal(146400)
+    assert result["total"] == Decimal(197400)
+
+
+def test_forecast_window_through_the_chat_entry_and_short_followup(monkeypatch):
+    from app.modules.assistant import forecast_answers
+
+    class FixedTime:
+        @staticmethod
+        def now(_zone):
+            from datetime import datetime
+
+            return datetime(2026, 11, 27)
+
+    monkeypatch.setattr(forecast_answers, "datetime", FixedTime)
+    calls = []
+
+    def read(engine, capability, params):
+        calls.append(params)
+        return dict(
+            report("sales", capability, "期间试算", "日报", "v1", scope=params),
+            forecast_status="scenario",
+            answer="预计成交额。",
+        )
+
+    monkeypatch.setattr(catalog, "read", read)
+    scope = ChatScope(domain="all")
+    for question in (
+        "预测12月1日到5日GMV",
+        "那7号呢",
+        "预测2026-11的GMV",
+        "预计截止到12月20日的GMV",
+    ):
+        run = QueryRun(None, scope, question)
+        result = asyncio.run(answer_question(None, question, "运营看板中心", [], run))
+        assert result["status"] == "answered" and result["usage"]["requests"] == 0
+        scope = ChatScope.model_validate(result["query_context"])
+    assert calls == [
+        {"month": "2026-12", "start": date(2026, 12, 1), "end": date(2026, 12, 5)},
+        {"month": "2026-12", "start": date(2026, 12, 7), "end": date(2026, 12, 7)},
+        {"month": "2026-11", "cutoff": None},
+        {"month": "2026-12", "start": date(2026, 12, 1), "end": date(2026, 12, 20)},
+    ]
+
+
+def test_forecast_ignores_the_supplemental_business_period_and_keeps_the_dated_basis(monkeypatch):
+    from app.modules.assistant import forecast_answers
+
+    extracted = []
+
+    def read(engine, capability, params):
+        extracted.append(params)
+        return dict(report("sales", capability, "预测", "日报", "1", scope=params), answer="完成")
+
+    monkeypatch.setattr(catalog, "read", read)
+    for question in (
+        "预测2026年11月GMV，顺便看2026年11月26日退款",
+        "预测2026年11月GMV，按2026年11月25日的完整销售日报",
+    ):
+        run = QueryRun(None, ChatScope(domain="all"), question)
+        asyncio.run(
+            forecast_answers.read_forecast(
+                run, dashboard.DashboardRequest(capability="sales_forecast")
+            )
+        )
+    assert extracted == [
+        {"month": "2026-11", "cutoff": None},
+        {"month": "2026-11", "cutoff": date(2026, 11, 25)},
+    ]

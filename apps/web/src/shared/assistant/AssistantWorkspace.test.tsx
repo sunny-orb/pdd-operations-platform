@@ -54,7 +54,7 @@ function TestPageScope({ selected }: { selected: boolean }) {
     />
   );
 }
-function renderAssistant(selected = true) {
+function renderAssistant(selected = true, follow = true) {
   render(
     <MemoryRouter initialEntries={["/products"]}>
       <AssistantWorkspace>
@@ -66,7 +66,33 @@ function renderAssistant(selected = true) {
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+  if (follow) enablePageFollow();
 }
+
+function enablePageFollow() {
+  fireEvent.click(screen.getByRole("switch", { name: "跟随页面" }));
+}
+
+it("首次打开默认全局，发送时不带当前页面筛选", async () => {
+  const request = vi.fn().mockResolvedValue({ ok: true, json: async () => answer });
+  vi.stubGlobal("fetch", (url: string, options: RequestInit) =>
+    url.endsWith("/models")
+      ? Promise.resolve({ ok: true, json: async () => ({ models: ["m"] }) })
+      : request(url, options),
+  );
+  renderAssistant(true, false);
+  expect(screen.getByRole("switch", { name: "跟随页面" }).getAttribute("aria-checked")).toBe(
+    "false",
+  );
+  expect(screen.getByText("全局问答")).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "预测下周GMV" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
+  const body = JSON.parse(request.mock.calls[0][1].body);
+  expect(body.page).toBe("运营看板中心");
+  expect(body.context).not.toHaveProperty("date_from");
+  expect(body.context).not.toHaveProperty("listing_id");
+  await screen.findByText(answer.answer);
+});
 
 it("首次提问前切页跟随推广页，重新打开仍保留草稿", () => {
   renderAssistant();
@@ -113,6 +139,7 @@ it.each([true, false])(
       </MemoryRouter>,
     );
     fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+    enablePageFollow();
     expect(
       within(screen.getByLabelText("建议问题")).getByRole("button", {
         name: "当前报告退款情况怎么样？",
@@ -448,6 +475,7 @@ it("新报告经营结果显式清除旧解释主题，追问阈值不带旧报�
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+  enablePageFollow();
   const ask = (value: string) => {
     fireEvent.change(screen.getByRole("textbox"), { target: { value } });
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
@@ -858,6 +886,7 @@ it.each(["t", ""])(
       </MemoryRouter>,
     );
     fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+    enablePageFollow();
     fireEvent.click(screen.getByRole("button", { name: "本月GMV目标达成怎么样？" }));
     await screen.findByText(answer.answer);
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "再看评级" } });
@@ -903,6 +932,7 @@ it("跨域追问保留四维多选，页面快捷提问自动使用当前筛选"
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+  enablePageFollow();
   fireEvent.click(screen.getByRole("button", { name: "当前期间商品整体表现怎么样？" }));
   await screen.findByText(answer.answer);
   expect(screen.getByRole("switch", { name: "跟随页面" }).getAttribute("aria-checked")).toBe(
@@ -1188,6 +1218,7 @@ it("生成中换款，首问固定甲款；这款取乙款，点名刚才的甲�
   );
   const ui = render(tree(product));
   fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+  enablePageFollow();
   const ask = (text: string) => {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
     fireEvent.click(screen.getByRole("button", { name: "发送问题" }));
@@ -1220,6 +1251,7 @@ it("页面筛选尚未就绪时保留输入并等待，关闭跟随后可以全�
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "AI助手" }));
+  enablePageFollow();
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "当前期间推广怎么样" } });
   expect((screen.getByRole("button", { name: "发送问题" }) as HTMLButtonElement).disabled).toBe(
     true,

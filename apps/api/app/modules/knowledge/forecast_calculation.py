@@ -176,6 +176,60 @@ def _comparison(previous, month, cutoff, daily, center, target):
     )
 
 
+def _weighted_daily(terms, days, daily):
+    return sum(
+        (_window_average(term["days"], days, daily) * Decimal(term["weight"]) for term in terms),
+        _ZERO,
+    )
+
+
+def calculate_window_projection(rule, *, start, end, daily, checked_through):
+    """同一 F01 口径实绩加延伸试算。已观测窗口中的缺日报不能补成估计或零。"""
+    cutoff = max(
+        (day for day, amount in daily.items() if day <= checked_through and _usable(amount)),
+        default=None,
+    )
+    actual_end = min(end, cutoff) if cutoff else None
+    actual_days = (
+        [start + timedelta(days=offset) for offset in range((actual_end - start).days + 1)]
+        if actual_end and actual_end >= start
+        else []
+    )
+    missing = [day for day in actual_days if not _usable(daily.get(day))]
+    estimated_from = max(start, cutoff + _DAY) if cutoff else start
+    estimate_days = max(0, (end - estimated_from).days + 1)
+    terms = rule["terms"]
+    needed = max(term["days"] for term in terms)
+    sample = (
+        [cutoff - timedelta(days=offset) for offset in range(needed - 1, -1, -1)] if cutoff else []
+    )
+    with localcontext(Context(prec=80, rounding=ROUND_HALF_EVEN)):
+        actual = _sum(actual_days, daily) if actual_days and not missing else None
+        center_daily = (
+            _weighted_daily(terms, sample, daily)
+            if estimate_days and sample and all(_usable(daily.get(day)) for day in sample)
+            else None
+        )
+        estimate = center_daily * estimate_days if center_daily is not None else None
+        total = None
+        if not missing and (not estimate_days or estimate is not None):
+            total = (actual if actual is not None else _ZERO) + (
+                estimate if estimate is not None else _ZERO
+            )
+    return dict(
+        cutoff=cutoff,
+        actual=actual,
+        actual_end=actual_end if actual_days else None,
+        missing=missing,
+        estimated=estimate,
+        estimated_from=estimated_from,
+        estimate_days=estimate_days,
+        center_daily=center_daily,
+        sample_days=needed,
+        total=total,
+    )
+
+
 def calculate_forecast(
     rule: Mapping,
     *,
@@ -213,13 +267,7 @@ def calculate_forecast(
             status = "insufficient_sample"
         else:
             status = "forecast"
-            center_daily = sum(
-                (
-                    _window_average(term["days"], days, daily) * Decimal(term["weight"])
-                    for term in rule["terms"]
-                ),
-                _ZERO,
-            )
+            center_daily = _weighted_daily(rule["terms"], days, daily)
             center = actual + remaining * center_daily
         scenarios = _scenarios(rule, month, days, daily, actual, remaining, comparable_start)
         notes = []

@@ -44,7 +44,7 @@ curl --noproxy '*' -sS http://127.0.0.1:8000/api/v1/assistant/chat \
 | 专用参数   | 推广 mode 为 store/product，目标 month 为 YYYY-MM，售后用 report_id、view、focus，其他商品筛选包括 product_key、keyword                                                                                                 |
 | 版本和主题 | 保留返回的 versions（最多 20 键）和 explanation（view、可选 report_id）。兼容 product_version/promotion_version。收到 explanation:null 要清旧主题                                                                       |
 
-**同一范围的追问沿用服务端返回的 `query_context`。** `risk_reference` 记录上轮明确点名的风险商品，含 listing_id、shop_id、data_version、date_from、date_to。原样回传供单款追问核验，收到 null 时清除。它独立于页面筛选。 页面跟随开启时，切页或修改筛选后的新问题使用新范围；明确引用旧问题时使用对应轮次的范围和相关历史。关闭跟随后，从全局入口提问，省略页面商品、店铺和日期。每次提交固定当时的筛选。可保留尚待澄清的问题，停止、失败和断流的半段正文排除在完成历史之外。
+**同一范围的追问沿用服务端返回的 `query_context`。** `risk_reference` 记录上轮明确点名的风险商品，含 listing_id、shop_id、data_version、date_from、date_to。原样回传供单款追问核验，收到 null 时清除。它独立于页面筛选。 页面跟随开启时，切页或修改筛选后的新问题使用新范围；明确引用旧问题时使用对应轮次的范围和相关历史。从默认全局入口提问时，省略页面商品、店铺和日期。每次提交固定当时的筛选。可保留尚待澄清的问题，停止、失败和断流的半段正文排除在完成历史之外。
 
 已答轮次仅有一份单款报告时，可在该 `history[]` 项附带 `product_query`，从报告原样取 `kind`、`product.listing_id`、`product.shop_id`、`period.date_to`，在该字段内用 `kind`、`listing_id`、`shop_id`、`date_to` 平铺传回。`kind` 为 `product_performance` 或 `product_promotion`。服务端核实当前商品与发布版本后，可直接承接只更换期间的追问。未传该字段时沿用普通问答流程。
 
@@ -67,6 +67,8 @@ curl --noproxy '*' -sS http://127.0.0.1:8000/api/v1/assistant/chat \
 正式六店月末 GMV 返回 `sales_forecast`。已核修订可直接复算；新版首次提问的解读调用计入 `usage.requests` 和 token，总数已包含 `sop_review_requests`。供应商用量未取得时省略无法确认的总数字段，并返回 `sop_review_usage_complete=false`。
 
 预测正文含数据截止日、结果和“查看预测 SOP”链接。客户端从 `reports[].versions.forecast_sop` 取飞书修订号用于展开依据，`forecast_inputs` 供核对经营输入。`notes` 提供本次使用的公式或所引章节。回算可写“截至 11 月 25 日”，原样回传 `query_context.forecast` 即可继续追问同一期间。复合问题另附本轮查证的其他指标。
+
+期间试算的 `query_context.forecast` 附 `start`、`end`（含首尾），月末回算使用 `cutoff`。期间报告 `period_gmv` 标记为 `estimated` 或 `observed`，可拆分时另附 `actual` 和 `estimated`，数据版本见 `reports[].versions.forecast_sales`。缺足够日报时不交付完整估算金额。
 
 「假设近 3 日占 60%、近 7 日占 40%，预测本月 GMV」在同一个接口返回 `scenario_center`（本题试算）和 `official_center`（正式预测），均为估计金额。新修订存在矛盾时返回 `status=no_evidence`、本版原句和出处，金额字段留空。经营建议使用已有公共查询，可同时引用业务数据和 SOP 章节。
 

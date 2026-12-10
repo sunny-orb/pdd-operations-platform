@@ -58,7 +58,7 @@ CAPABILITIES = {
     "sales_performance": ("sales", "店铺经营、流量、转化、退款与推广"),
     "sales_trend": ("sales", "店铺经营逐日趋势"),
     "sales_shops": ("sales", "全部店铺贡献和排名"),
-    "sales_forecast": ("sales", "按生效的公共SOP预测六店月末GMV、情景和目标进度"),
+    "sales_forecast": ("sales", "按生效的公共SOP预测六店月末GMV、目标进度，或试算指定期间"),
     "business_knowledge": (
         "definitions",
         "公共 SOP 短目录，以及所选文档的当前原文与出处",
@@ -91,7 +91,7 @@ def enabled(capability: Capability, public_sops_enabled: bool) -> bool:
 
 def catalog(domain="all", *, public_sops_enabled=True):
     hints = {
-        "sales_forecast": "仅六店、一个自然月；截至日须在问题中明示",
+        "sales_forecast": "仅六店；月度回算截止日和试算区间由用户问题指定",
         "business_knowledge": "省略document_key看目录；传document_key及keyword读原文",
         "sales_trend": (
             "view选shop_revenue/shop_visitors/buyer_conversion/aov/"

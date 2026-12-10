@@ -12,8 +12,9 @@ from app.modules.sales.contracts import SalesError
 from app.modules.sales.source_policy import SHOPS
 
 from . import catalog
+from .forecast_periods import forecast_window, is_forecast_period_followup
 
-_AMOUNT = re.compile(r"gmv|成交金?额|交易金?额|销售[收金额]|能卖|卖多少", re.I)
+_AMOUNT = re.compile(r"gmv|成交金?额|交易金?额|销售[收金额]|能卖|卖多少|卖多[少大]", re.I)
 _ESTIMATE = re.compile(r"预测|预估|预计|估计|估一?[下算]|推[演算]|大概能|有望|能卖")
 _MONTH_END = re.compile(r"月[底末]|收官|(?:本月|这个月).{0,6}(?:最终|最后)")
 _MONTH_END_QUESTION = re.compile(r"多少|什么水平|什么量级|能到|能达|会到|大概|大致|大约")
@@ -35,7 +36,11 @@ _OTHER = re.compile(
     r"顺便|另外|再[看查问]|同时.{0,3}[看查]|(?:并|以及|还有|和).{0,5}(?:退款|退货|商品排行|天气|库存|推广花费)"
 )
 _AS_OF = re.compile(
-    r"(?:截至|截止|算到|算至)\s*(?:(\d{4})[-年/.])?(\d{1,2})[月/.-](\d{1,2})(?:日|号)?"
+    r"(?:截至|截止(?:到|至)?|算到|算至)\s*(?:(\d{4})[-年/.])?(\d{1,2})[月/.-](\d{1,2})(?:日|号)?"
+)
+_DATED_BASIS = re.compile(
+    r"(?:按|根据|依据|用)(?:照)?\s*((?:\d{4}[-年/.])?\d{1,2}[月/.-]\d{1,2}(?:日|号)?)"
+    r"的?(?:完整)?(?:销售日报|经营数据|日报|数据|实绩)"
 )
 _SINGLE_MESSAGE = "这篇预测 SOP 适用于拼多多六店合计。要看整个平台，可以问「预测本月六店 GMV」。"
 
@@ -168,9 +173,9 @@ def forecast_intent(question: str, prior: str = "", *, has_context=False) -> str
         and not _OTHER_TOPIC.search(text)
     ):
         return "forecast"
-    if forecast_followup(text) and (
-        has_context or (prior and forecast_intent(prior) in {"knowledge", "forecast", "mixed"})
-    ):
+    if (
+        forecast_followup(text) or is_forecast_period_followup(_normalized_forecast_text(text))
+    ) and (has_context or (prior and forecast_intent(prior) in {"knowledge", "forecast", "mixed"})):
         asks_method = (
             _METHOD.search(text)
             or re.search(_CONFLICT, text)
@@ -194,18 +199,17 @@ def forecast_intent(question: str, prior: str = "", *, has_context=False) -> str
     return "forecast"
 
 
-def forecast_period(question, selected_month, today):
-    """明确的月份优先；日期指明“截至”时保留当日，转换成领域查询的排他上界。"""
-    from .chat import Clarify
-
+def _normalized_forecast_text(question):
     for i in range(11, -1, -1):
         question = question.replace(_MONTH_NAMES[i], f"{i + 1}月")
-    question = re.sub(
-        r"(?:按|根据|依据|用)(?:照)?\s*((?:\d{4}[-年/.])?\d{1,2}[月/.-]\d{1,2}(?:日|号)?)"
-        r"的?(?:完整)?(?:销售日报|经营数据|日报|数据|实绩)",
-        r"截至\1",
-        question,
-    )
+    return _DATED_BASIS.sub(r"截至\1", question)
+
+
+def forecast_period(question, selected_month, today):
+    """确定自然月及可选的历史回算截止日。"""
+    from .chat import Clarify
+
+    question = _normalized_forecast_text(question)
     cutoffs = list(_AS_OF.finditer(question))
     if len({cut.groups() for cut in cutoffs}) > 1:
         raise Clarify("请指定本次回算的一个截止日。")
@@ -264,7 +268,20 @@ async def read_forecast(run, request):
     selected = run.scope
     hypothesis = _HYPOTHETICAL.search(question)
     asks_weights = bool(hypothesis and ("权重" in question or _WEIGHT.search(question)))
-    remembered = selected.forecast if forecast_followup(question) or asks_weights else None
+    # 复合题中，补查业务自己的日期不参与预测期间解析。
+    supplement = _OTHER.search(question)
+    forecast_question = (
+        question[: supplement.start()]
+        if not method and supplement and asks_for_projection(question[: supplement.start()])
+        else question
+    )
+    text = _normalized_forecast_text(forecast_question)
+    period_followup = is_forecast_period_followup(re.sub(r"\s+", "", text))
+    remembered = (
+        selected.forecast
+        if forecast_followup(question) or period_followup or asks_weights
+        else None
+    )
     if method:
         params = {"keyword": request.keyword or question}
         if request.document_key:
@@ -297,6 +314,10 @@ async def read_forecast(run, request):
             raise Clarify("该假设缺少可核验的换算依据，可以先看六店的基准预测。")
         if (
             _SINGLE.search(question)
+            or any(
+                n not in ("六", "6")
+                for n in re.findall(r"(\d+|[一二两三四五六七八九十]+)(?:家|个)(?:门)?店", question)
+            )
             or any(n in question for n in _SHOP_NAMES)
             or (
                 not remembered
@@ -326,25 +347,63 @@ async def read_forecast(run, request):
         ):
             raise Clarify(_SINGLE_MESSAGE)
         today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-        month, cutoff = forecast_period(
-            question, remembered.month if remembered else selected.month, today
+        bare_day_followup = period_followup and bool(
+            re.fullmatch(r"(?:那|换成|改成|再算)?\s*\d{1,2}[号日](?:呢|有多少)?[？?。]?", text)
         )
+        anchor = (
+            remembered.month
+            if remembered and (not period_followup or bare_day_followup)
+            else selected.month
+        )
+        cutoff_match = _AS_OF.search(text)
+        historical_cutoff = cutoff_match and (
+            not _ESTIMATE.search(text[: cutoff_match.start()])
+            or bool(_MONTH_END.search(text))
+            or bool(_DATED_BASIS.search(forecast_question))
+        )
+        window = forecast_window(_AS_OF.sub("", text) if historical_cutoff else text, anchor, today)
         if (
-            remembered
-            and remembered.cutoff
-            and not cutoff
-            and remembered.month == month.strftime("%Y-%m")
+            not window
+            and remembered
+            and remembered.start
+            and not period_followup
+            and not historical_cutoff
         ):
-            cutoff = remembered.cutoff
-            if cutoff.replace(day=1) != month or cutoff >= today:
-                raise Clarify("请确认这次预测需要回看的销售截止日。")
-        if request.month and request.month != month.strftime("%Y-%m"):
-            raise Clarify("请在问题中明确要预测的月份。")
-        if request.date_from or (request.date_to and request.date_to != cutoff):
-            raise Clarify("这篇 SOP 从月初累计，回看时请在问题中写明截止日期。")
-        params = {"month": month.strftime("%Y-%m"), "cutoff": cutoff}
-        if weights:
-            params["scenario_weights"] = weights
+            window = (remembered.start, remembered.end)
+        if window:
+            if weights:
+                raise Clarify("指定权重的对比试算请按一个自然月提问。")
+            if historical_cutoff:
+                raise Clarify("回算指定日期时，请指定一个要预测的自然月。")
+            if (
+                request.month
+                and request.month != window[0].strftime("%Y-%m")
+                or request.date_from
+                and request.date_from != window[0]
+                or request.date_to
+                and request.date_to != window[1]
+            ):
+                raise Clarify("预测区间以问题中的日期为准，请直接写在问题里。")
+            params = {"month": window[0].strftime("%Y-%m"), "start": window[0], "end": window[1]}
+        else:
+            month, cutoff = forecast_period(text, anchor, today)
+            if (
+                remembered
+                and remembered.cutoff
+                and not cutoff
+                and not period_followup
+                and remembered.month == month.strftime("%Y-%m")
+            ):
+                cutoff = remembered.cutoff
+                if cutoff.replace(day=1) != month or cutoff >= today:
+                    raise Clarify("请确认这次预测需要回看的销售截止日。")
+            if request.month and request.month != month.strftime("%Y-%m"):
+                raise Clarify("请在问题中明确要预测的月份。")
+            if request.date_from or (request.date_to and request.date_to != cutoff):
+                raise Clarify("这篇 SOP 从月初累计，回看时请在问题中写明截止日期。")
+            params = {"month": month.strftime("%Y-%m"), "cutoff": cutoff}
+            if weights:
+                params["scenario_weights"] = weights
     key = (request.capability, tuple(sorted(params.items())))
     if key not in run.report_cache:
         options = {"sop_session": run.sop_session} if "document_key" in params else {}

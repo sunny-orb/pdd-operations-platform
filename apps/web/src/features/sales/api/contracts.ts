@@ -131,11 +131,42 @@ const trendMetricsSchema = z.object({
   promotion_ctr: trendValueSchema,
   promotion_roi: trendValueSchema,
 });
-const trendPointSchema = z.object({ date, metrics: trendMetricsSchema });
+export const comparisonSchema = z.object({
+  previous_value: numeric,
+  change_rate: numeric,
+  state: z.enum([
+    "observed",
+    "current_missing",
+    "previous_missing",
+    "partial",
+    "zero_baseline",
+    "unmatched_date",
+  ]),
+});
+const comparisonPairSchema = z.object({ mom: comparisonSchema, yoy: comparisonSchema });
+const comparisonWindowSchema = z.object({ start: date, end: date });
+const periodComparisonsSchema = z.object({
+  current: comparisonWindowSchema,
+  mom: comparisonWindowSchema.nullable(),
+  yoy: comparisonWindowSchema.nullable(),
+  metrics: z.record(z.string(), comparisonPairSchema),
+});
+export type SalesPeriodComparisons = z.infer<typeof periodComparisonsSchema>;
+const trendPointSchema = z.object({
+  date,
+  metrics: trendMetricsSchema,
+  comparison_dates: z.object({ mom: date, yoy: date.nullable() }).optional(),
+  comparisons: z.record(z.string(), comparisonPairSchema).optional(),
+});
 export const performanceTrendSchema = z.object({
-  data: z.object({ points: z.array(trendPointSchema).min(1) }),
+  data: z.object({
+    points: z.array(trendPointSchema).min(1),
+    period_comparisons: periodComparisonsSchema.optional(),
+  }),
   meta: metaSchema,
 });
+export type SalesComparison = z.infer<typeof comparisonSchema>;
+export type SalesTrendResponse = z.infer<typeof performanceTrendSchema>;
 export type SalesTrendMetric = keyof z.infer<typeof trendMetricsSchema>;
 export type SalesTrendValue = z.infer<typeof trendValueSchema>;
 export type SalesTrendPoint = z.infer<typeof trendPointSchema>;

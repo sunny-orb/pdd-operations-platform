@@ -12,18 +12,19 @@ import {
   YAxis,
 } from "recharts";
 import {
-  performanceTrendSchema,
+  type SalesTrendResponse,
   type SalesTrendMetric,
   type SalesTrendPoint,
   type Scope,
 } from "../api/contracts";
-import { detailPath, useSalesDetail } from "../api/details";
 import {
   baselineMetricState,
   dailyMetricState,
   dailyMetricValue,
   dailyRelativeChange,
-  percentagePointChange,
+  comparisonRate,
+  comparisonNote,
+  comparisonShortNote,
   performanceMetrics,
 } from "../performanceMetrics";
 import "./sales-performance-trend.css";
@@ -32,18 +33,10 @@ const axisFormat = new Intl.NumberFormat("zh-CN", {
   style: "percent",
   maximumSignificantDigits: 5,
 });
-const changeFormat = new Intl.NumberFormat("zh-CN", {
-  style: "percent",
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-  signDisplay: "exceptZero",
-});
-
 type TrendDay = {
   date: string;
   point: SalesTrendPoint;
   changes: Partial<Record<SalesTrendMetric, number | null>>;
-  rateDayChanges: Partial<Record<SalesTrendMetric, string>>;
 };
 
 /** 按可见曲线的极值向外取整到最近刻度，包含 0% 基准。 */
@@ -74,17 +67,14 @@ function trendAxis(series: TrendDay[], metrics: SalesTrendMetric[]) {
   return { hasChanges, ticks };
 }
 
-function displayedChange(value: number | null | undefined) {
-  return value == null ? "—" : changeFormat.format(value);
-}
-
 function PointTooltip({ day, metrics }: { day: TrendDay; metrics: SalesTrendMetric[] }) {
   return (
     <div className="sales-performance-tooltip" role="status">
       <div className="sales-performance-tooltip-head">
         <time dateTime={day.date}>{day.date}</time>
         <span>当日原值</span>
-        <span>较首日</span>
+        <span>日环比</span>
+        <span>日同比</span>
       </div>
       {metrics.map((key) => {
         const point = day.point.metrics[key];
@@ -99,15 +89,26 @@ function PointTooltip({ day, metrics }: { day: TrendDay; metrics: SalesTrendMetr
               {dailyMetricValue(key, point.value)}
               {state && <small>{state}</small>}
             </strong>
-            <strong>{displayedChange(day.changes[key])}</strong>
-            {day.rateDayChanges[key] !== undefined && (
-              <small className="sales-performance-tooltip-day-change">
-                较前一日 {day.rateDayChanges[key]}
-              </small>
-            )}
+            {(["mom", "yoy"] as const).map((kind) => (
+              <strong
+                key={kind}
+                title={`${day.point.comparison_dates?.[kind] ?? "无对应日期"}：${comparisonNote(day.point.comparisons?.[key]?.[kind])}`}
+              >
+                {comparisonRate(day.point.comparisons?.[key]?.[kind])}
+                {day.point.comparisons?.[key]?.[kind]?.change_rate == null && (
+                  <small>{comparisonShortNote(day.point.comparisons?.[key]?.[kind])}</small>
+                )}
+              </strong>
+            ))}
           </div>
         );
       })}
+      <p className="sales-performance-comparison-dates">
+        环比对比 {day.point.comparison_dates?.mom ?? "—"} · 同比对比{" "}
+        {day.point.comparison_dates?.yoy ?? "—"}
+        <br />
+        增减为相对变化率
+      </p>
     </div>
   );
 }
@@ -258,43 +259,31 @@ function TrendChart({ series, metrics }: { series: TrendDay[]; metrics: SalesTre
 /** 只查询当前经营范围；八个指标共享一次响应，切卡只改绘图和明细。 */
 export function SalesPerformanceTrend({
   scope,
-  version,
+  path,
+  response,
+  error,
+  retry,
   shopName,
   rangeLabel,
   metrics,
-  onConflict,
 }: {
   scope: Scope;
-  version?: string;
+  path: string | null;
+  response: SalesTrendResponse | null;
+  error: string | null;
+  retry: () => void;
   shopName: string;
   rangeLabel: string;
   metrics: SalesTrendMetric[];
-  onConflict: () => void;
 }) {
-  const path = detailPath("performance/trend", version, {
-    date_from: scope.from,
-    date_to: scope.to,
-    ...(scope.shop ? { shop_id: scope.shop } : {}),
-  });
-  const { data, error, retry } = useSalesDetail(path, performanceTrendSchema, onConflict);
   const [showDetails, setShowDetails] = useState(false);
-  const points = data?.data.points;
+  const points = response?.data.points;
   const baseline = points?.find(({ date }) => date === scope.from);
   const series = useMemo<TrendDay[]>(() => {
-    const rateMetrics = metrics.filter((key) => performanceMetrics[key].unit === "%");
     return (
-      points?.map((point, index) => ({
+      points?.map((point) => ({
         date: point.date,
         point,
-        rateDayChanges: Object.fromEntries(
-          rateMetrics.map((key) => [
-            key,
-            percentagePointChange(
-              point.metrics[key].value,
-              points[index - 1]?.metrics[key].value ?? null,
-            ),
-          ]),
-        ),
         changes: Object.fromEntries(
           metrics.map((key) => [
             key,
@@ -366,7 +355,7 @@ export function SalesPerformanceTrend({
           {showDetails && (
             <div className="sales-performance-table-scroll">
               <table aria-label={`${label}逐日数据`}>
-                <caption>涨跌幅以 {scope.from} 为基准</caption>
+                <caption>日环比对比前一日，日同比对比去年同日；增减为相对变化率</caption>
                 <thead>
                   <tr>
                     <th scope="col">日期</th>
@@ -378,19 +367,29 @@ export function SalesPerformanceTrend({
                   </tr>
                 </thead>
                 <tbody>
-                  {series.map(({ date, point: { metrics: values }, changes, rateDayChanges }) => (
+                  {series.map(({ date, point }) => (
                     <tr key={date}>
                       <th scope="row">{date}</th>
                       {metrics.map((key) => {
-                        const point = values[key];
-                        const state = dailyMetricState(key, point);
+                        const value = point.metrics[key];
+                        const state = dailyMetricState(key, value);
                         return (
                           <td key={key}>
-                            {dailyMetricValue(key, point.value)}
-                            {changes[key] != null && <small>{displayedChange(changes[key])}</small>}
-                            {rateDayChanges[key] !== undefined && (
-                              <small>较前一日 {rateDayChanges[key]}</small>
-                            )}
+                            {dailyMetricValue(key, value.value)}
+                            {(["mom", "yoy"] as const).map((kind) => (
+                              <small
+                                key={kind}
+                                title={`${point.comparison_dates?.[kind] ?? "无对应日期"}：${comparisonNote(point.comparisons?.[key]?.[kind])}`}
+                              >
+                                {kind === "mom" ? "日环比" : "日同比"}{" "}
+                                {comparisonRate(point.comparisons?.[key]?.[kind])}
+                                {point.comparisons?.[key]?.[kind]?.change_rate == null && (
+                                  <span className="sales-comparison-reason">
+                                    {comparisonNote(point.comparisons?.[key]?.[kind])}
+                                  </span>
+                                )}
+                              </small>
+                            ))}
                             {state && <small>{state}</small>}
                           </td>
                         );

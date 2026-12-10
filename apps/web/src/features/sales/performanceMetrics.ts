@@ -1,4 +1,4 @@
-import type { SalesTrendMetric, SalesTrendValue } from "./api/contracts";
+import type { SalesComparison, SalesTrendMetric, SalesTrendValue } from "./api/contracts";
 import { count, fixed, percent } from "./format";
 import { decimalParts, formatFixedDecimal } from "../../shared/format/decimal";
 
@@ -86,4 +86,35 @@ export function dailyMetricState(metric: SalesTrendMetric, point: SalesTrendValu
     case "zero_denominator":
       return "当日分母非正";
   }
+}
+
+/** 比较率只格式化后端十进制结果；不把缺失或零基数显示为0%。 */
+export function comparisonRate(comparison?: SalesComparison) {
+  const rate = comparison?.change_rate;
+  if (rate == null) return "—";
+  const value = formatFixedDecimal(rate, 2, 2)!;
+  return `${!value.startsWith("-") && value !== "0.00" ? "+" : ""}${value}%`;
+}
+
+export function comparisonNote(comparison?: SalesComparison) {
+  return {
+    observed: "相对变化率",
+    current_missing: "当期指标暂无可用值",
+    previous_missing: "比较期暂无可用数据",
+    partial: "两期数据覆盖不足，暂不可比",
+    zero_baseline: "比较基数为0，暂不可比",
+    unmatched_date: "去年没有对应日期，暂不可比",
+  }[comparison?.state ?? "previous_missing"];
+}
+
+/** 图表窄列使用简短原因；完整解释仍可在逐日明细和卡片提示中读取。 */
+export function comparisonShortNote(comparison?: SalesComparison) {
+  return {
+    observed: "",
+    current_missing: "当日缺值",
+    previous_missing: "无比较数据",
+    partial: "覆盖不足",
+    zero_baseline: "基数为0",
+    unmatched_date: "无对应日",
+  }[comparison?.state ?? "previous_missing"];
 }

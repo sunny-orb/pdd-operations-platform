@@ -93,3 +93,24 @@
   display: inline-block;
   white-space: nowrap;
 }
+
+.m3-sales-scope .sales-kpi-comparisons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 14px;
+  margin-top: 8px;
+  color: #526984;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.m3-sales-scope .sales-kpi-comparisons > span {
+  position: relative;
+  z-index: 2;
+  cursor: help;
+}
+.m3-sales-scope .sales-kpi-comparisons > span:focus-visible {
+  outline: 2px solid var(--sales-blue);
+  outline-offset: 2px;
+  border-radius: 2px;
+}

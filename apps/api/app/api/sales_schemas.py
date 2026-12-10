@@ -134,13 +134,46 @@ class TrendMetrics(BaseModel):
     promotion_roi: TrendValue
 
 
+class ComparisonResult(BaseModel):
+    previous_value: Numeric | None
+    change_rate: Numeric | None
+    state: Literal[
+        "observed",
+        "current_missing",
+        "previous_missing",
+        "partial",
+        "zero_baseline",
+        "unmatched_date",
+    ]
+
+
+class MetricComparisons(BaseModel):
+    mom: ComparisonResult
+    yoy: ComparisonResult
+
+
 class TrendPoint(BaseModel):
     date: str
     metrics: TrendMetrics
+    comparison_dates: dict[str, str | None]
+    comparisons: dict[str, MetricComparisons]
+
+
+class ComparisonWindow(BaseModel):
+    start: str
+    end: str
+
+
+class PeriodComparisons(BaseModel):
+    current: ComparisonWindow
+    mom: ComparisonWindow | None
+    yoy: ComparisonWindow | None
+    metrics: dict[str, MetricComparisons]
 
 
 class TrendSeries(BaseModel):
     points: list[TrendPoint]
+    period_comparisons: PeriodComparisons
 
 
 class PerformanceTrendResponse(BaseModel):

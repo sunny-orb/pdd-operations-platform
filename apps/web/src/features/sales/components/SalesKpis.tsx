@@ -1,8 +1,19 @@
 import { memo } from "react";
-import { Card } from "antd";
-import type { FiltersResponse, SalesMetrics, SalesTrendMetric, ShopItem } from "../api/contracts";
+import { Card, Tooltip } from "antd";
+import type {
+  FiltersResponse,
+  SalesMetrics,
+  SalesTrendMetric,
+  SalesPeriodComparisons,
+  ShopItem,
+} from "../api/contracts";
 import { count, fixed, money, percent } from "../format";
-import { performanceMetrics } from "../performanceMetrics";
+import {
+  comparisonRate,
+  comparisonNote,
+  dailyMetricValue,
+  performanceMetrics,
+} from "../performanceMetrics";
 import { RefundDetails } from "./RefundDetails";
 import "./sales-kpis.css";
 
@@ -14,6 +25,9 @@ export const SalesKpis = memo(function SalesKpis({
   shopName,
   rangeLabel,
   sources,
+  comparisons,
+  comparisonError,
+  comparisonLoading,
   selectedMetrics = [],
   onMetricChange,
 }: {
@@ -23,6 +37,9 @@ export const SalesKpis = memo(function SalesKpis({
   shopName: string;
   rangeLabel: string;
   sources?: FiltersResponse["data"]["sources"];
+  comparisons?: SalesPeriodComparisons;
+  comparisonError?: string | null;
+  comparisonLoading?: boolean;
   selectedMetrics?: readonly SalesTrendMetric[];
   onMetricChange?: (metric: SalesTrendMetric) => void;
 }) {
@@ -74,6 +91,26 @@ export const SalesKpis = memo(function SalesKpis({
           </div>
           <strong>{value}</strong>
           <small>{note}</small>
+          <div className="sales-kpi-comparisons">
+            {(["mom", "yoy"] as const).map((kind) => {
+              const compared = comparisons?.metrics[key]?.[kind];
+              const window = comparisons?.[kind];
+              const dates = window ? `${window.start} 至 ${window.end}` : "无对应比较日期";
+              const reason = comparisonError
+                ? "比较数据读取失败，可在经营趋势处重试"
+                : comparisonLoading
+                  ? "正在读取比较数据"
+                  : comparisonNote(compared);
+              const description = `${dates} · ${reason}${compared?.previous_value != null ? ` · 比较原值 ${dailyMetricValue(key, compared.previous_value)}` : ""}`;
+              return (
+                <Tooltip key={kind} title={description} trigger={["hover", "focus", "click"]}>
+                  <span tabIndex={0}>
+                    {kind === "mom" ? "环比" : "同比"} {comparisonRate(compared)}
+                  </span>
+                </Tooltip>
+              );
+            })}
+          </div>
           {key === "refund_rate" && failed && (
             <small className="sales-refund-warning">
               退款数据更新未成功，

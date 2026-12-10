@@ -1654,6 +1654,27 @@ filters成功读取当前已发布版本；尚无版本返回503 `SALES_NOT_CONN
 
 经营趋势 `GET /sales/performance/trend?date_from&date_to&shop_id?&data_version` 采用和 `performance` 相同的经营日历、店铺身份及输入版本。响应 `data.points` 包含所选范围首尾在内的每个业务日，每日八指标各返回十进制字符串或NULL、状态 `observed/partial/no_records/field_null/unmatched/not_connected/zero_denominator`、已知输入数 `observed` 及适用输入数 `expected`。销售类按店铺、退款按配对店铺、推广按适用店铺渠道计数。每日值使用同一已发布PostgreSQL快照及现有经营卡规则，区间比率仍按相容分子分母汇总。按范围读取退款和推广输入，店铺日沿用快照内发布版读取，再按业务日归组。前端沿现有版本冲突恢复，指标切换只重绘，图表单独加载和重试。
 
+<a id="m3-performance-comparisons"></a>
+
+#### 经营期间与逐日比较（2026-12-10）
+
+同一趋势响应增加以下字段，八卡与趋势共用一次请求；旧经营八卡原值和公式不改。
+
+| 字段                                         | 含义                                                                                                       |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `points[].comparison_dates.mom/yoy`          | 日环比前一自然日、日同比去年同月同日，包含所选首日之前一天；无对应闰日为NULL                               |
+| `points[].comparisons[metric].mom/yoy`       | 每日比较结果：`previous_value`为比较日原值，`change_rate`为相对变化十进制字符串或NULL，`state`说明可比状态 |
+| `period_comparisons.current/mom/yoy`         | 本期与比较期的实际`start/end`；本期含首尾，环比为紧邻之前的同等天数；同比为去年同月同日区间                |
+| `period_comparisons.metrics[metric].mom/yoy` | 所选期间整体的比较结果，结构与日比较相同，不能累计或平均日变化率                                           |
+
+期间环比沿用现有商品周期比较的前一连续等长区间，作为本次实现默认，未标为用户对该窗口的单独确认；例如2026-12-01—09比较2026-11-22—30，同比比较2025-12-01—09。它不等于上月同期。日同比不按星期或活动节点自动移日；所选期间包含无法映射到去年的2月29日时，该期间同比为不可比。
+
+全部同比、环比按（当前值－比较值）÷比较值绝对值计算，API保留12位十进制，页面按相对变化百分比保留两位。金额、数量先分别合计；转化率、客单价、退款金额占比、CTR及ROI以每期原始相容分子分母计算，比较前不使用为原值展示而舍入后的比率，最终变化率才按ROUND_HALF_UP规范化。分数有理运算只用于变化率，不把金额转为浮点数。原值依旧使用元、人、百分比和倍数；不将相对变化百分比写成百分点。
+
+`state`为`observed/current_missing/previous_missing/partial/zero_baseline/unmatched_date`。仅两期该指标适用店铺/渠道日输入齐套时提供变化率；当前或比较期缺值、覆盖不足、比较基数为0或日期无法对应时返回NULL与原因。本期真实0且比较基数非0可以返回−100%；没有去年输入不显示0%。原经营原值仍按既有已知记录与配对规则展示，不能因比较不可用而遮蔽原值。
+
+当前、前期及去年同期在同一已发布PostgreSQL只读RR快照内读取。只合并必要且重叠/相邻的窗口，不读取窗口之间无关历史，不逐日发SQL，不在GET接数。前端只格式化后端比较结果；切指标只重绘，加载/失败/版本冲突按当前请求表达，不残留其他日期/店铺的比较。
+
 顶部覆盖提示的动态字段边界：逐店销售天数/缺日取`coverage`；新增`refund_coverage`只用于展示所选日期范围内的退款记录覆盖，`state`为observed/not_connected，`missing_record_dates`表示同店同日整行不存在，`null_amount_dates`表示行存在但`reported_refund_amount IS NULL`，真实0不计缺失。两类日期互斥，均独立于销售记录；未接入时不推断无记录。全店响应日期可重复（每店每天一条），逐店响应无跨店重复。原`refund_match.missing_dates`仍仅用于已有销售金额日期的配对解释，指标算法不改。`promotion_channels.latest_observed_date`取当前店铺范围、所选时段内有效记录的最大业务日，无记录为null；顶部提示按渠道汇总六店该字段，仅展示一次。原`source.observed_through`仍为渠道全体数据最大日，其他区块不变。最近检查成功时展示`meta.last_success_at`，失败/中断/进行中时取`last_attempt_at`（缺失才回退成功时间），失败保旧需明确状态；它是检查时间，不随历史日期筛选伪造过去时间。
 
 推广说明新增`promotion_channels.record_issues`，仅描述当前店铺/日期范围生效推广行的覆盖：每项为shop_id、date、kind（missing_record/null_fields）、fields（spend/attributed_revenue/clicks/impressions中为空的字段）；缺行的fields为空数组，真实0不列异常。以已有数仓/历史整行优先后的行集推导，不参与花费、CTR、ROI计算；来源未接入时前端优先显示暂无可用数据，不把清单定性为上游漏采。经营页只用这些字段解释实际受影响的指标；正常数据不显示推广异常块。`promotion_supplements`仍返回完整历史及supplement/warehouse/outside_range状态，独立的“统计口径与历史补充”仅展示status=supplement且位于当前日期/店铺范围的记录。历史补齐选取与金额、比率计算均不变，前端不二次计算，也不从金额为0推断停投。

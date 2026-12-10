@@ -207,3 +207,25 @@ it("退款更新失败在卡片保留短提示，检查时间只放计算明细"
     "最近检查时间",
   );
 });
+
+it("卡片只展示整个期间的同比环比率值，并保留缺比较数据的原因", async () => {
+  const pair = {
+    mom: { previous_value: "100", change_rate: "0.25", state: "observed" as const },
+    yoy: { previous_value: null, change_rate: null, state: "previous_missing" as const },
+  };
+  const comparisons = {
+    current: { start: "2026-10-26", end: "2026-10-27" },
+    mom: { start: "2026-10-24", end: "2026-10-25" },
+    yoy: { start: "2025-10-26", end: "2025-10-27" },
+    metrics: { shop_revenue: pair },
+  };
+  render(<SalesKpis {...props} comparisons={comparisons} />);
+  const card = screen.getByText("销售金额").closest(".kpi-card")! as HTMLElement;
+  expect(within(card).getByText("环比 +25.00%")).toBeTruthy();
+  expect(within(card).getByText("同比 —")).toBeTruthy();
+  await userEvent.tab();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(within(card).getByText("同比 —"));
+  const tooltip = await screen.findByText("2025-10-26 至 2025-10-27 · 比较期暂无可用数据");
+  expect(tooltip.getAttribute("role")).toBe("tooltip");
+});

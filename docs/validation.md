@@ -18,6 +18,8 @@
 
 [右侧助手开放提问、跨页销售与 DeepSeek 深度思考上线](validation/2026-11-28.md#assistant-production-release)（2026-11-28）。
 
+[AI 助手默认全局、GMV 期间试算与 Worker 网络验收](validation/2026-12-10-assistant.md)（2026-12-10，生产）。
+
 [公共飞书 SOP、F01 日报与六店 GMV 预测上线](validation/2026-11-28.md#assistant-full-production)（2026-11-28）。
 
 [口语问能力、开放回答与按需取数](validation/2026-11-28.md#assistant-semantic-replies) · [预测后换题与两种范围的浏览器验收](validation/2026-11-28.md#assistant-open-conversation)（2026-11-28，本地）。

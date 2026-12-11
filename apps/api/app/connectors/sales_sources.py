@@ -16,9 +16,26 @@ from app.modules.sales.datasets import (
     SOURCE_PAGE_SIZE,
     SPECS,
 )
+from app.modules.sales.source_normalization import numeric
 from app.modules.sales.source_policy import MAX_ATTEMPTS, validate_read_window
 from app.modules.sales.window_incremental import normalize_sales_window
 from app.modules.source_read_policy import read_spans
+
+PROMOTION_SPEND_KEYS = ("总花费(元)", "花费(元)")
+
+
+def promotion_metrics(data):
+    """同源JSON→既有必要投影；同义花费只取一次，缺键/冲突拒绝，零和NULL保留。"""
+    if not any(key in data for key in PROMOTION_SPEND_KEYS):
+        raise SalesError("SOURCE_PROMOTION_SPEND_SCHEMA_CHANGED")
+    values = [(data[key], numeric(data[key])) for key in PROMOTION_SPEND_KEYS if key in data]
+    valid = [(raw, value) for raw, value in values if value is not None]
+    if len({value for _, value in valid}) > 1:
+        raise SalesError("SOURCE_PROMOTION_SPEND_CONFLICT")
+    projected = {key: data.get(key) for key in PROMOTION_METRICS}
+    # 保留既有归档投影与解释器；更名只改变来源键，不改变金额或已有空值规则。
+    projected[PROMOTION_SPEND_KEYS[0]] = valid[0][0] if valid else None
+    return projected
 
 
 class SalesSourceReader:
@@ -85,7 +102,11 @@ class SalesSourceReader:
                                 raise ValueError
                         except (ValueError, TypeError) as exc:
                             raise SalesError("SOURCE_JSON_INVALID") from exc
-                        row["metrics"] = {key: data.get(key) for key in PROMOTION_METRICS}
+                        row["metrics"] = (
+                            promotion_metrics(data)
+                            if spec.code == "shop_channel_product_promotion"
+                            else {key: data.get(key) for key in PROMOTION_METRICS}
+                        )
                     rows.append(row)
                 if len(page) < SOURCE_PAGE_SIZE:
                     break

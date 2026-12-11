@@ -59,8 +59,9 @@ def test_sales_read_budget_resets_by_seven_day_window_not_page(monkeypatch, code
         monkeypatch.setattr(module, "PRODUCT_REGION_SOURCE_MAX_ROWS", 2)
         monkeypatch.setattr(module, "SOURCE_PAGE_SIZE", 2)
         reader = module.SalesSourceReader.for_test(None)
+    metrics = {"总花费(元)": None} if code == "shop_channel_product_promotion" else {}
     rows = [
-        dict(id=str(i), dt=day, json_data=json.dumps({}))
+        dict(id=str(i), dt=day, json_data=json.dumps(metrics))
         for i, day in enumerate(["2026-11-01"] * 2 + ["2026-11-08"] * 2)
     ]
     calls = []

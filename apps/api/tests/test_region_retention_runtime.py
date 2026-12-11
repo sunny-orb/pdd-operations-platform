@@ -155,34 +155,37 @@ def test_statement_and_transaction_budgets_do_not_escape_session(sales_pg, proje
 
     observed = []
 
-    def idle(c, policy):
-        observed.append(
-            tuple(
-                c.execute(
-                    sa.text(
-                        "SELECT current_setting('statement_timeout'),"
-                        "current_setting('lock_timeout'),"
-                        "current_setting('transaction_timeout'),current_setting('work_mem'),"
-                        "current_setting('max_parallel_workers_per_gather')"
-                    )
-                ).one()
-            )
+    def settings(c):
+        return tuple(
+            c.execute(
+                sa.text(
+                    "SELECT current_setting('statement_timeout'),"
+                    "current_setting('lock_timeout'),"
+                    "current_setting('transaction_timeout'),current_setting('work_mem'),"
+                    "current_setting('max_parallel_workers_per_gather')"
+                )
+            ).one()
         )
+
+    def idle(c, policy):
+        observed.append(settings(c))
         return {"status": "idle"}
 
-    validate = database_retention.validate_schema
+    with sales_pg.connect() as c:
+        baseline = settings(c)
 
     def validate_budget(c):
         idle(c, None)
         assert c.scalar(sa.text("SELECT current_setting('transaction_read_only')")) == "on"
-        validate(c)
+        # 此处只验会话预算；真实目录、漂移拒绝与慢预检取消由各自PG用例覆盖。
 
     monkeypatch.setattr(database_retention, "validate_schema", validate_budget)
     monkeypatch.setattr(region_retention, "step", idle)
-    assert maintain_regions(sales_pg, project, sync_complete=True)["status"] == "idle"
+    result = maintain_regions(sales_pg, project, sync_complete=True)
+    assert result["status"] == "idle", result
     assert observed == [("1500ms", "100ms", "2s", "4MB", "0")] * 2
     with sales_pg.connect() as c:
-        assert c.scalar(sa.text("SELECT current_setting('transaction_timeout')")) == "0"
+        assert settings(c) == baseline
 
 
 def test_commit_failure_is_failed_not_reclaimed(sales_pg, project, monkeypatch):

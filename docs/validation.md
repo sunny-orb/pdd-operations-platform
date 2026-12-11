@@ -4,6 +4,8 @@
 
 ## 验证记录索引
 
+[店铺经营期间与逐日同比环比](validation/2026-12-10-sales-comparisons.md)（2026-12-10）。
+
 [业务 PG 内网切换、来源数仓公网与五页对账](validation/2026-12-02.md#pg-private-route)（2026-12-02，生产）。
 
 [飞书登录正式上线、三天会话与公司员工浏览器验收](validation/2026-12-02.md#feishu-auth-production) · [原应用浅蓝图标验收](validation/2026-12-02.md#飞书应用图标)（2026-12-02）。

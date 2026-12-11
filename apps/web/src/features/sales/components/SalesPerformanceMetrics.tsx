@@ -1,5 +1,12 @@
 import { useState } from "react";
-import type { FiltersResponse, SalesResult, SalesTrendMetric, Scope } from "../api/contracts";
+import {
+  performanceTrendSchema,
+  type FiltersResponse,
+  type SalesResult,
+  type SalesTrendMetric,
+  type Scope,
+} from "../api/contracts";
+import { detailPath, useSalesDetail } from "../api/details";
 import { StableContent } from "../../../shared/components/StableContent";
 import { SalesKpis } from "./SalesKpis";
 import { SalesPerformanceTrend } from "./SalesPerformanceTrend";
@@ -22,6 +29,12 @@ export function SalesPerformanceMetrics({
   rangeLabel: string;
   onConflict: () => void;
 }) {
+  const path = detailPath("performance/trend", !pending ? result?.meta.data_version : undefined, {
+    date_from: scope.from,
+    date_to: scope.to,
+    ...(scope.shop ? { shop_id: scope.shop } : {}),
+  });
+  const trend = useSalesDetail(path, performanceTrendSchema, onConflict);
   const [metrics, setMetrics] = useState<SalesTrendMetric[]>([
     "shop_revenue",
     "shop_visitors",
@@ -46,17 +59,22 @@ export function SalesPerformanceMetrics({
           shopName={shopName}
           rangeLabel={rangeLabel}
           sources={sources}
+          comparisons={!pending ? trend.data?.data.period_comparisons : undefined}
+          comparisonError={trend.error}
+          comparisonLoading={!!path && !trend.data && !trend.error}
           selectedMetrics={metrics}
           onMetricChange={toggleMetric}
         />
       </StableContent>
       <SalesPerformanceTrend
         scope={scope}
-        version={result?.meta.data_version}
+        path={path}
+        response={trend.data}
+        error={trend.error}
+        retry={trend.retry}
         shopName={shopName}
         rangeLabel={rangeLabel}
         metrics={metrics}
-        onConflict={onConflict}
       />
     </>
   );

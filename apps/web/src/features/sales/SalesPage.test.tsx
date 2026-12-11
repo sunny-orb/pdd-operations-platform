@@ -93,7 +93,7 @@ it("销售助手采用已应用的店铺、目标月份、期间和已发布版�
   );
 });
 
-it("八卡按同一首日比较涨跌，保留零基准、缺基准及趋势重试的原值", async () => {
+it("曲线保留首日基准，明细显示独立日环比同比且切指标不重取", async () => {
   const metricKeys = [
     "shop_revenue",
     "shop_visitors",
@@ -128,12 +128,44 @@ it("八卡按同一首日比较涨跌，保留零基准、缺基准及趋势重�
       metricKeys.map((key) => [key, values[key] == null ? missing : observed(values[key])]),
     ),
   }));
+  const change = (rate: string | null, previous: string | null, state = "observed") => ({
+    change_rate: rate,
+    previous_value: previous,
+    state,
+  });
+  const dayChanges: Record<string, ReturnType<typeof change>>[] = [
+    {},
+    {
+      shop_revenue: change("0.2", "100"),
+      shop_visitors: change(null, "0", "zero_baseline"),
+      promotion_roi: change("0.5", "2"),
+    },
+    {
+      shop_revenue: change("-1", "120"),
+      shop_visitors: change("-0.5", "20"),
+      buyer_conversion: change("-0.166666666667", "0.06"),
+      refund_rate: change(null, "0", "zero_baseline"),
+    },
+  ];
+  const comparedPoints = points.map((point, i) => ({
+    ...point,
+    comparison_dates: { mom: `2026-10-${24 + i}`, yoy: `2025-10-${25 + i}` },
+    comparisons: Object.fromEntries(
+      metricKeys.map((key) => [
+        key,
+        {
+          mom: dayChanges[i][key] ?? change(null, null, "previous_missing"),
+          yoy: change(null, null, "previous_missing"),
+        },
+      ]),
+    ),
+  }));
   let attempts = 0;
   const request = vi.fn(async (path: string) => {
     if (path.includes("/performance/trend?")) {
       attempts++;
       if (attempts === 1) return { ok: false, status: 503, json: async () => ({}) };
-      return { ok: true, json: async () => ({ meta: testMeta, data: { points } }) };
+      return { ok: true, json: async () => ({ meta: testMeta, data: { points: comparedPoints } }) };
     }
     return { ok: true, json: async () => syntheticResponse(path) };
   });
@@ -153,28 +185,29 @@ it("八卡按同一首日比较涨跌，保留零基准、缺基准及趋势重�
   const compared = await within(trend).findByRole("table", { name: "多指标逐日数据" });
   const day = within(within(compared).getByRole("row", { name: /2026-10-26/ }));
   expect(day.getByText("¥120.00")).toBeTruthy();
-  expect(day.getByText("+20.00%")).toBeTruthy();
+  expect(day.getByText("日环比 +20.00%")).toBeTruthy();
   expect(day.getByText("20 人")).toBeTruthy();
   expect(day.getByText("6.00%")).toBeTruthy();
-  expect(day.getByText("较前一日 —")).toBeTruthy();
+  expect(day.getAllByText("日同比 —").length).toBeGreaterThan(0);
+  expect(day.getAllByText("比较期暂无可用数据").length).toBeGreaterThan(0);
   const nextDay = within(within(compared).getByRole("row", { name: /2026-10-27/ }));
   expect(nextDay.getByText("5.00%")).toBeTruthy();
-  expect(nextDay.getByText("较前一日 -1.00 个百分点")).toBeTruthy();
+  expect(nextDay.getByText("日环比 -16.67%")).toBeTruthy();
   expect(within(trend).getByText("首日为 0")).toBeTruthy();
   expect(within(trend).getByText("首日无值")).toBeTruthy();
   fireEvent.click(kpis.getByRole("button", { name: "查看 退款金额占比 趋势" }));
   fireEvent.click(kpis.getByRole("button", { name: "查看 点击率 趋势" }));
-  expect(nextDay.getByText("较前一日 +1.25 个百分点")).toBeTruthy();
-  expect(nextDay.getByRole("cell", { name: /4\.00%.*较前一日 —/ })).toBeTruthy();
+  expect(nextDay.getByText("日环比 —", { selector: 'small[title*="比较基数为0"]' })).toBeTruthy();
+  expect(nextDay.getByRole("cell", { name: /4\.00%.*日环比 —/ })).toBeTruthy();
   expect(within(compared).getByText("¥0.00")).toBeTruthy();
-  expect(within(compared).getByText("-100.00%")).toBeTruthy();
+  expect(within(compared).getByText("日环比 -100.00%")).toBeTruthy();
   const roi = kpis.getByRole("button", { name: "查看 ROI 趋势" });
   const sales = kpis.getByRole("button", { name: "查看 销售金额 趋势" });
   fireEvent.click(roi);
   expect(roi.getAttribute("aria-pressed")).toBe("true");
   expect(sales.getAttribute("aria-pressed")).toBe("true");
   expect(day.getByText("3.00 倍")).toBeTruthy();
-  expect(day.getByText("+50.00%")).toBeTruthy();
+  expect(day.getByText("日环比 +50.00%")).toBeTruthy();
   fireEvent.click(sales);
   expect(sales.getAttribute("aria-pressed")).toBe("false");
   expect(day.queryByText("¥120.00")).toBeNull();

@@ -99,7 +99,7 @@
 }
 
 .m3-sales-scope .sales-performance-tooltip {
-  max-width: min(340px, calc(100vw - 48px));
+  max-width: min(460px, calc(100vw - 32px));
   padding: 10px 12px;
   border: 1px solid #dce3ec;
   border-radius: 8px;
@@ -117,7 +117,7 @@
 
 .m3-sales-scope .sales-performance-tooltip > div {
   display: grid;
-  grid-template-columns: minmax(6.5em, 1fr) minmax(5.25em, auto) minmax(5em, auto);
+  grid-template-columns: minmax(6em, 1fr) minmax(6em, auto) repeat(2, minmax(4.5em, auto));
   align-items: baseline;
   gap: 3px 8px;
   margin-top: 4px;
@@ -214,4 +214,15 @@
   .m3-sales-scope .sales-performance-table-scroll :is(th, td) {
     padding-inline: 6px;
   }
+}
+
+.m3-sales-scope .sales-performance-comparison-dates {
+  margin: 7px 0 0;
+  color: #5d708a;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.m3-sales-scope .sales-comparison-reason {
+  display: block;
 }

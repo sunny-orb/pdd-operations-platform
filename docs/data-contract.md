@@ -333,21 +333,23 @@ M1七指标、辅助链路、窗口/榜单、评分与风险的字段和计算�
 | [商品推广概览](https://bi.kktree.cn/#/data_source?tableId=WeuYq9W2IS) `ods_rpa_pdd_product_promotion_overview_f` | 7列：id、dt、time_granularity、shop_name、json_data、updated_at、shop_id | 店铺×日期×统计周期，指标在json_data中文键内；M2仅用day、不含上海当天；与BWD商品推广记录是不同粒度 |
 | [明星店铺](https://bi.kktree.cn/#/data_source?tableId=fewtsqJwmN) `pdd_star_shop`                                | 19列；页面必要字段及缺列见下表；金额与广告计数为DOUBLE                   | 店铺×日期×统计周期，现行仅官方店663599807；无商品键、无净交易额，不填伪造商品ID或净额             |
 
-| 规范字段（建议）                     | 概览源真实字段/JSON键                       | 明星源真实字段                       | 类型与取值边界                                                                        |
-| ------------------------------------ | ------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------- |
-| source_record_id、source_id          | id、来源表标识                              | id、来源表标识                       | ID字符串并结合来源追溯；原型店铺日渠道拒绝重复不等于真实源唯一键已验收                |
-| business_date、granularity           | dt、time_granularity                        | dt、time_granularity                 | 日期标签、统计周期；仅day，支付日已按M2-02确认，归因窗口仍待补证；不把recent_7d等叠加 |
-| shop_id、shop_name、channel          | shop_id、shop_name；渠道映射商品推广        | shop_id、shop_name；渠道映射明星店铺 | 沿已核六店身份；无商品链接维度                                                        |
-| spend                                | json_data[总花费(元)] / json_data[花费(元)] | cost                                 | 元；同源已证实的旧/新键兼容，不采用成交花费或其他口径替代                             |
-| attributed_revenue                   | json_data[交易额(元)]                       | transaction_amount                   | 元；两渠道独立/支付日已确认，归因天数与覆盖待核                                       |
-| net_attributed_revenue               | json_data[净交易额(元)]                     | 未提供                               | 元/可空；源净口径直接沿用，不另扣退款；明星缺项不得填0                                |
-| attributed_deals                     | json_data[成交笔数]                         | transaction_count                    | NUMERIC计数；不与净/结算笔数、订单或买家混用，日期/渠道沿M2-01/02，归因天数待核       |
-| impressions                          | json_data[曝光量]                           | impression_count                     | NUMERIC计数，广告曝光而非商品UV                                                       |
-| clicks                               | json_data[点击量]                           | click_count                          | NUMERIC计数，保留来源精度                                                             |
-| source_updated_at、source_created_at | updated_at                                  | create_time                          | 各保留来源时间语义；create_time不冒充更新时间或应用同步成功时间                       |
-| roi、net_roi、ctr、cvr、cpc          | 由上述相容原值重算                          | 由上述相容原值重算，净ROI无输入      | 具体公式只在3.5.2维护，不平均/相加源比率，不把缺值视为0                               |
+| 规范字段（建议）                     | 概览源真实字段/JSON键                                          | 明星源真实字段                       | 类型与取值边界                                                                        |
+| ------------------------------------ | -------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------- |
+| source_record_id、source_id          | id、来源表标识                                                 | id、来源表标识                       | ID字符串并结合来源追溯；原型店铺日渠道拒绝重复不等于真实源唯一键已验收                |
+| business_date、granularity           | dt、time_granularity                                           | dt、time_granularity                 | 日期标签、统计周期；仅day，支付日已按M2-02确认，归因窗口仍待补证；不把recent_7d等叠加 |
+| shop_id、shop_name、channel          | shop_id、shop_name；渠道映射商品推广                           | shop_id、shop_name；渠道映射明星店铺 | 沿已核六店身份；无商品链接维度                                                        |
+| spend                                | json_data[总花费(元)]（旧）；json_data[花费(元)]（12/3起实查） | cost                                 | 元；同源已证实的旧/新键兼容；不采用成交花费或其他口径替代                             |
+| attributed_revenue                   | json_data[交易额(元)]                                          | transaction_amount                   | 元；两渠道独立/支付日已确认，归因天数与覆盖待核                                       |
+| net_attributed_revenue               | json_data[净交易额(元)]                                        | 未提供                               | 元/可空；源净口径直接沿用，不另扣退款；明星缺项不得填0                                |
+| attributed_deals                     | json_data[成交笔数]                                            | transaction_count                    | NUMERIC计数；不与净/结算笔数、订单或买家混用，日期/渠道沿M2-01/02，归因天数待核       |
+| impressions                          | json_data[曝光量]                                              | impression_count                     | NUMERIC计数，广告曝光而非商品UV                                                       |
+| clicks                               | json_data[点击量]                                              | click_count                          | NUMERIC计数，保留来源精度                                                             |
+| source_updated_at、source_created_at | updated_at                                                     | create_time                          | 各保留来源时间语义；create_time不冒充更新时间或应用同步成功时间                       |
+| roi、net_roi、ctr、cvr、cpc          | 由上述相容原值重算                                             | 由上述相容原值重算，净ROI无输入      | 具体公式只在3.5.2维护，不平均/相加源比率，不把缺值视为0                               |
 
-2026-12-10/11实查：概览源自12/3起将“总花费(元)”改为“花费(元)”。连接器仅在此来源兼容两键，归档继续使用既有规范键；保留真实零和已知键显式空值，非法值、两键有效金额冲突、完全无已知键均拒绝发布。商品明细为另一独立粒度，不按店铺金额分摊或反推费用；源值“-”保留缺失，平台不再提供的其他指标也不得补0。归档解释器、数据库结构及定时计划不变。
+2026-12-10/11 同源字段复核：12/1、12/2 六店仍提供旧花费键，12/3—12/8 六店改为新键，原旧键不存在。连接器在JSON边界兼容两个已证实键并输出既有旧键投影；真实零保留，已知键显式空值仍为空，非法值、两键有效金额冲突或完全无已知键均拒绝发布；归档解释器和数据库结构不变。30条正分母样本支持新键金额与来源实际投产比的关系，另有6条零花费记录不用于除法；该有限样本不扩大为全历史或其他费用列的可互换证明。商品明细 `total_cost`、`transaction_cost` 的源列缺失另查，不将店铺金额分摊至商品、不反推填入正式花费。[当前证据与限制](source-evidence.md#promotion-spend-field-20261210)
+
+12/11商品明细补采后，12/3—12/10的51条总花费原值为“-”，继续保持缺失，不补0；上下文其他费用指标据业务同事反馈已下线，保持空值，不能用总花费替代。店铺概览与商品明细独立粒度，金额不强行相等。
 
 概览源20条样例中仅17条day参与核对，其中10条正分母支持总/净投产及CTR/CVR；明星源20条day支持总投产及CTR/CVR。样例范围、容差与误差统一见[来源证据](source-evidence.md#m2-store-source-review)，不由字段名或这批有限样例推定归因互斥、全历史覆盖、稳定来源键、修订删除或所有净额定义已验收。概览源与明星源没有提供跨源成交去重键，不能自行按金额/日期猜同一成交。
 
